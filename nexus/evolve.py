@@ -29,7 +29,7 @@ from typing import Callable, Optional
 # Imported at module level so tests (and the CLI) can monkeypatch the
 # attribute on this module and capture the dispatch verbatim.
 from nexus.backends import execute_route
-from nexus import sim
+from nexus import harness2, sim
 from nexus.events import DEFAULT_EVENTS_PATH, emit_event, new_span_id, new_trace_id
 from nexus.router import load_routes, resolve_route
 
@@ -48,6 +48,10 @@ IMMUTABLE_LOCKED_FILES: tuple[str, ...] = (
     "nexus/assay.py",
     "nexus/errata.py",
     "nexus/contract.py",
+    "nexus/harness.py",
+    "nexus/harness2.py",
+    "nexus/tools.py",
+    "config/harness/hooks.json",
     "config/sim_policy.json",
     "config/policies",
     "config/evals",
@@ -130,6 +134,11 @@ SCOPE_PRESETS: dict[str, dict] = {
         ),
         "editable_dirs": ("config/profiles", "native"),
         "description": "Full Python harness plus native/ compiled language rewrites (Rust/C/Zig/Go)",
+    },
+    "harness": {
+        "editable_files": ("config/routes.json",),
+        "editable_dirs": ("config/harness", "config/profiles"),
+        "description": "Harness^2 modular components (prompts, guardrails, skills, scripts, subagents, profiles, routes) with hooks.json locked",
     },
 }
 
@@ -1299,6 +1308,8 @@ def build_proposer_prompt(
     spec: Optional[BenchmarkSpec] = None,
     trajectory_feedback: Optional[list[dict]] = None,
     pareto_elites: Optional[list[dict]] = None,
+    track: str = "unified",
+    experience_md: str = "",
 ) -> str:
     """Build the Proposer prompt; only the evolve split may ever reach it."""
     if baseline.split != "evolve":
@@ -1323,6 +1334,25 @@ def build_proposer_prompt(
     for directive in PROACTIVE_RESEARCH_DIRECTIVES:
         lines.append(f"- {directive}")
     lines.append("")
+    track_key = str(track or "unified").strip().lower()
+    if track_key == "general":
+        lines.append("## Proposer Track: General Agentic Editor")
+        lines.append(
+            "Act as a general agentic editor. Prioritise broad agentic reliability: "
+            "explicit planning before edits, verification discipline (predict then check), "
+            "robust failure handling, and plain prompt clarity. Prefer changes that keep "
+            "every route and task healthy instead of overfitting one failure."
+        )
+        lines.append("")
+    elif track_key == "domain":
+        lines.append("## Proposer Track: Domain-Specific Editor")
+        lines.append(
+            "Act as a domain-specific editor. Prioritise domain constraints: routing "
+            "rules and precedence, task edge cases, keyword collisions, and exact schema "
+            "precision for this benchmark's tasks. Prefer targeted fixes that respect "
+            "domain semantics over broad rewrites."
+        )
+        lines.append("")
     lines.append("## Improvement Incentive & Ladder")
     lines.append(
         "Always look for the simplest high-leverage win across the ladder below "
@@ -1374,6 +1404,15 @@ def build_proposer_prompt(
         lines.append("## Pareto archive elites")
         for elite in pareto_elites:
             lines.append("- " + json.dumps(elite, ensure_ascii=False))
+        lines.append("")
+    distilled = str(experience_md or "").strip()
+    if distilled:
+        lines.append("## Distilled Domain Experience (EXPERIENCE.md)")
+        lines.append(
+            "Lessons from earlier verified runs in this domain (already scanned for "
+            "held-out leakage). Reuse them; do not repeat recorded dead ends."
+        )
+        lines.append(distilled)
         lines.append("")
     lines.append("## Complete SIM LEDGER (injected without truncation)")
     lines.append(sim.format_sim_for_prompt(ledger))
@@ -1490,6 +1529,110 @@ def build_selector_prompt(
     return "\n".join(lines)
 
 
+def build_composer_prompt(
+    ledger: dict,
+    baseline: EvalReport,
+    candidates: list[dict],
+    editable_contents: dict[str, str],
+    *,
+    round_num: int,
+    domain: str,
+    policy_models: list[str],
+    objective: str = "balanced",
+) -> str:
+    """Build the Composer prompt; only the evolve split may ever reach it.
+
+    The Composer merges non-conflicting improvements from the valid,
+    non-regressing candidates into one composite proposal.  Held-out data is
+    rejected by the same firewall as the Proposer and Selector prompts.
+    """
+    if baseline.split != "evolve":
+        raise ValueError(
+            f"composer input must be the evolve split, got '{baseline.split}' "
+            "(held-out firewall)"
+        )
+    obj = normalize_objective(objective)
+
+    def _fmt(value: object) -> str:
+        return "-" if value in (None, "") else str(value)
+
+    usable = [
+        cand
+        for cand in (candidates or [])
+        if isinstance(cand, dict)
+        and cand.get("scope_ok", True)
+        and not cand.get("error")
+        and not cand.get("regressed")
+    ]
+
+    lines: list[str] = []
+    lines.append("You are the Composer in the Nexus self-improvement loop.")
+    lines.append(
+        f"Domain: {domain}. Benchmark: evolve split only. Round: {round_num}. "
+        f"Objective: {obj}. Policy models: {_models_label(policy_models)}."
+    )
+    lines.append(
+        f"Baseline: passed {baseline.passed}/{baseline.total} "
+        f"(score {baseline.score:.4f}, latency_ms {baseline.latency_ms:.2f}, "
+        f"tokens_total {baseline.tokens_total})."
+    )
+    lines.append("")
+    lines.append("## Canonical directives (mandatory)")
+    for directive in CANONICAL_DIRECTIVES:
+        lines.append(f"- {directive}")
+    lines.append("")
+    lines.append("## Complete SIM LEDGER (injected without truncation)")
+    lines.append(sim.format_sim_for_prompt(ledger))
+    lines.append("")
+    lines.append("## Valid non-regressing candidates (evaluated on the evolve split)")
+    if usable:
+        for cand in usable:
+            summary = {
+                "sample": cand.get("sample"),
+                "track": cand.get("track"),
+                "what": cand.get("what"),
+                "fixed": list(cand.get("fixed") or []),
+                "score": cand.get("score"),
+                "latency_ms": float(cand.get("latency_ms") or 0.0),
+                "edits": list(cand.get("edits") or []),
+            }
+            lines.append(f"- {json.dumps(summary, ensure_ascii=False)}")
+    else:
+        lines.append("(no valid non-regressing candidate)")
+    lines.append("")
+    lines.append("## Current editable file contents")
+    if editable_contents:
+        for rel, content in sorted(editable_contents.items()):
+            lines.append(f"### {rel}")
+            lines.append(content)
+            lines.append("")
+    else:
+        lines.append("(no editable file is currently readable)")
+        lines.append("")
+    lines.append("## Required response")
+    lines.append(
+        "Merge the non-conflicting improvements from the candidates above and "
+        "resolve conflicts into ONE composite proposal. Return ONLY one JSON "
+        "object with these keys:"
+    )
+    lines.append(_PROPOSAL_SCHEMA)
+    lines.append("Rules:")
+    lines.append(
+        "- Merge every disjoint fix; when two candidates conflict, keep the one "
+        "with the stronger evolve-split evidence."
+    )
+    lines.append(
+        "- 'edits' may only touch the editable paths/dirs allowed by policy; mode "
+        "'write' creates or replaces the file, mode 'replace' swaps every exact "
+        "'search' occurrence for 'replace'."
+    )
+    lines.append(
+        "- The composite must preserve every passing task: a regression rejects it."
+    )
+    lines.append("- Never reference held-out tasks: their outcomes stay outside this loop.")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Proposal handling
 
@@ -1527,6 +1670,73 @@ def parse_json_object(text: str) -> dict:
             pass
 
     raise ValueError("could not parse a JSON object from the response")
+
+
+def _parse_with_repair(
+    raw_output: str,
+    *,
+    repair_instruction: str,
+    repair_role: str,
+    repair_intent: str,
+    trace_id: str,
+    round_span: str,
+    workspace: Path,
+    route_key: str,
+    events_path: Path,
+    allow_fallback: bool,
+    optimizer_fn: Optional[Callable[[str, str], str]],
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    elapsed_ms: int = 0,
+) -> tuple[Optional[dict], str, int, int, int]:
+    """Parse one JSON response with a single repair hop; return `(proposal, error, tokens...)`."""
+    try:
+        return parse_json_object(raw_output), "", tokens_in, tokens_out, elapsed_ms
+    except ValueError as exc:
+        repaired_raw = ""
+        if str(raw_output or "").strip():
+            repair_prompt = (
+                f"{repair_instruction}\n"
+                f"Parse error was: {exc}\n\nOriginal output:\n{raw_output[:4000]}"
+            )
+            if optimizer_fn is not None:
+                repaired_raw = str(optimizer_fn(repair_role, repair_prompt) or "")
+                tokens_in += max(1, len(repair_prompt) // 4)
+                tokens_out += max(1, len(repaired_raw) // 4)
+            else:
+                repair_result, _repair_error = _execute_route_span(
+                    trace_id,
+                    round_span,
+                    workspace,
+                    route_key,
+                    repair_prompt,
+                    events_path=events_path,
+                    allow_fallback=allow_fallback,
+                    intent_label=repair_intent,
+                )
+                if repair_result is not None:
+                    repaired_raw = repair_result.output
+                    tokens_in += repair_result.tokens_in
+                    tokens_out += repair_result.tokens_out
+                    elapsed_ms += repair_result.elapsed_ms
+        if str(repaired_raw or "").strip():
+            try:
+                return parse_json_object(repaired_raw), "", tokens_in, tokens_out, elapsed_ms
+            except ValueError as exc2:
+                return (
+                    None,
+                    f"proposal rejected: {type(exc2).__name__}: {exc2}",
+                    tokens_in,
+                    tokens_out,
+                    elapsed_ms,
+                )
+        return (
+            None,
+            f"proposal rejected: {type(exc).__name__}: {exc}",
+            tokens_in,
+            tokens_out,
+            elapsed_ms,
+        )
 
 
 def _enforce_size(content: str, policy: ScopePolicy, rel: str) -> None:
@@ -2067,11 +2277,14 @@ def _run_candidate(
     sandboxes_lock: Optional[threading.Lock] = None,
     trajectory_feedback: Optional[list[dict]] = None,
     pareto_elites: Optional[list[dict]] = None,
+    track: str = "unified",
+    experience_md: str = "",
 ) -> dict:
     """Obtain, verify and score one candidate proposal."""
     sample_id = f"r{round_num}s{sample}"
     candidate: dict = {
         "sample": sample_id,
+        "track": track,
         "problem_id": "",
         "problem_name": "",
         "tier": "adaptable",
@@ -2114,6 +2327,8 @@ def _run_candidate(
         spec=spec,
         trajectory_feedback=trajectory_feedback,
         pareto_elites=pareto_elites,
+        track=track,
+        experience_md=experience_md,
     )
     # Held-out firewall: no model-facing string may carry held-out data.
     _assert_no_held_out_leak(proposer_prompt, spec)
@@ -2158,45 +2373,29 @@ def _run_candidate(
                 )
 
     if proposal is None and not candidate["error"]:
-        try:
-            proposal = parse_json_object(raw_output)
-        except ValueError as exc:
-            repaired_raw = ""
-            if raw_output.strip():
-                repair_prompt = (
-                    "Convert your previous response into ONLY a valid single JSON object matching: "
-                    '{"problem_id":"new","problem_name":"...","tier":"adaptable","action":"new","what":"...","predicted":[],"edits":[{"path":"...","mode":"write","content":"..."}]}. '
-                    f"Parse error was: {exc}\n\nOriginal output:\n{raw_output[:4000]}"
-                )
-                if optimizer_fn is not None:
-                    repaired_raw = str(optimizer_fn("proposer_repair", repair_prompt) or "")
-                    tokens_in += max(1, len(repair_prompt) // 4)
-                    tokens_out += max(1, len(repaired_raw) // 4)
-                else:
-                    r_res, _r_err = _execute_route_span(
-                        trace_id,
-                        round_span,
-                        workspace,
-                        proposer_route,
-                        repair_prompt,
-                        events_path=events_path,
-                        allow_fallback=allow_fallback,
-                        intent_label="evolve:propose-repair",
-                    )
-                    if r_res is not None:
-                        repaired_raw = r_res.output
-                        tokens_in += r_res.tokens_in
-                        tokens_out += r_res.tokens_out
-                        elapsed_ms += r_res.elapsed_ms
-            if repaired_raw.strip():
-                try:
-                    proposal = parse_json_object(repaired_raw)
-                except ValueError as exc2:
-                    candidate["failure_class"] = "parse_error"
-                    candidate["error"] = f"proposal rejected: {type(exc2).__name__}: {exc2}"
-            else:
-                candidate["failure_class"] = "parse_error"
-                candidate["error"] = f"proposal rejected: {type(exc).__name__}: {exc}"
+        repair_instruction = (
+            "Convert your previous response into ONLY a valid single JSON object matching: "
+            '{"problem_id":"new","problem_name":"...","tier":"adaptable","action":"new","what":"...","predicted":[],"edits":[{"path":"...","mode":"write","content":"..."}]}.'
+        )
+        proposal, parse_error, tokens_in, tokens_out, elapsed_ms = _parse_with_repair(
+            raw_output,
+            repair_instruction=repair_instruction,
+            repair_role="proposer_repair",
+            repair_intent="evolve:propose-repair",
+            trace_id=trace_id,
+            round_span=round_span,
+            workspace=workspace,
+            route_key=proposer_route,
+            events_path=events_path,
+            allow_fallback=allow_fallback,
+            optimizer_fn=optimizer_fn,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            elapsed_ms=elapsed_ms,
+        )
+        if parse_error:
+            candidate["failure_class"] = "parse_error"
+            candidate["error"] = parse_error
     if proposal is not None and not candidate["error"]:
         try:
             _merge_proposal(candidate, proposal)
@@ -2304,6 +2503,188 @@ def _run_candidate(
     return candidate
 
 
+def _run_composer_candidate(
+    *,
+    workspace: Path,
+    spec: BenchmarkSpec,
+    policy: ScopePolicy,
+    baseline: EvalReport,
+    round_num: int,
+    raw_output: str,
+    composer_prompt: str,
+    trace_id: str,
+    round_span: str,
+    composer_route: str,
+    policy_routes: Optional[list[str]],
+    repeats: int,
+    events_path: Path,
+    allow_fallback: bool,
+    optimizer_fn: Optional[Callable[[str, str], str]],
+    sandboxes: dict,
+    sandboxes_lock: Optional[threading.Lock] = None,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    elapsed_ms: int = 0,
+    optimizer_model: str = "",
+) -> dict:
+    """Verify and score the Composer's composite proposal as sample `composed`."""
+    candidate: dict = {
+        "sample": "composed",
+        "track": "composed",
+        "problem_id": "",
+        "problem_name": "",
+        "tier": "adaptable",
+        "action": "new",
+        "strategy": "",
+        "what": "",
+        "predicted": [],
+        "edits": [],
+        "fixed": [],
+        "missed": [],
+        "regressed": [],
+        "passed": baseline.passed,
+        "total": baseline.total,
+        "score": None,
+        "latency_ms": 0.0,
+        "tokens_total": 0,
+        "metrics": {},
+        "results": {},
+        "traces": {},
+        "touched": [],
+        "scope_ok": False,
+        "error": "",
+        "failure_class": "",
+        "accepted": False,
+        "recorded": False,
+        "optimizer_model": optimizer_model,
+        "proposer_route": composer_route,
+        "policy_models": list(baseline.policy_models),
+    }
+
+    proposal, parse_error, tokens_in, tokens_out, elapsed_ms = _parse_with_repair(
+        raw_output,
+        repair_instruction=(
+            "Convert your previous response into ONLY a valid single composite JSON object matching: "
+            f"{_PROPOSAL_SCHEMA}"
+        ),
+        repair_role="composer_repair",
+        repair_intent="evolve:compose-repair",
+        trace_id=trace_id,
+        round_span=round_span,
+        workspace=workspace,
+        route_key=composer_route,
+        events_path=events_path,
+        allow_fallback=allow_fallback,
+        optimizer_fn=optimizer_fn,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        elapsed_ms=elapsed_ms,
+    )
+    if parse_error:
+        candidate["failure_class"] = "parse_error"
+        candidate["error"] = parse_error
+    elif proposal is not None and not candidate["error"]:
+        try:
+            _merge_proposal(candidate, proposal)
+            _assert_no_proposal_leak(candidate, spec)
+        except ValueError as exc:
+            candidate["failure_class"] = "parse_error"
+            candidate["error"] = f"proposal rejected: {type(exc).__name__}: {exc}"
+            candidate["what"] = ""
+            candidate["problem_name"] = ""
+            candidate["predicted"] = []
+            candidate["edits"] = []
+
+    if not candidate["error"]:
+        try:
+            sandbox_root, touched, tempdir = apply_edits_in_sandbox(
+                workspace, spec, candidate["edits"], policy
+            )
+        except PermissionError as exc:
+            candidate["failure_class"] = "scope_violation"
+            candidate["error"] = f"scope violation: {type(exc).__name__}: {exc}"
+        except ValueError as exc:
+            candidate["failure_class"] = "scope_violation"
+            candidate["error"] = f"edits rejected: {type(exc).__name__}: {exc}"
+        else:
+            if sandboxes_lock is not None:
+                with sandboxes_lock:
+                    sandboxes["composed"] = (sandbox_root, tempdir)
+            else:
+                sandboxes["composed"] = (sandbox_root, tempdir)
+            candidate["touched"] = touched
+            candidate["scope_ok"] = True
+            effective_build = policy.build_cmd or tuple(spec.build_cmd or ())
+            if effective_build:
+                build_ok, build_err = _run_sandbox_build(
+                    sandbox_root, effective_build, policy.build_timeout_s
+                )
+                if not build_ok:
+                    candidate["error"] = build_err
+            if not candidate["error"]:
+                try:
+                    cand_eval = evaluate_split(
+                        sandbox_root,
+                        spec,
+                        split="evolve",
+                        policy_routes=policy_routes,
+                        repeats=repeats,
+                    )
+                except (OSError, ValueError, KeyError) as exc:
+                    candidate["error"] = (
+                        f"sandbox evaluation failed: {type(exc).__name__}: {exc}"
+                    )
+                else:
+                    outcomes = sim.compute_task_outcomes(
+                        baseline.results, cand_eval.results, candidate["predicted"]
+                    )
+                    candidate["fixed"] = outcomes["fixed"]
+                    candidate["missed"] = outcomes["missed"]
+                    candidate["regressed"] = outcomes["regressed"]
+                    candidate["passed"] = outcomes["passed"]
+                    candidate["total"] = outcomes["total"]
+                    candidate["score"] = outcomes["score"]
+                    candidate["latency_ms"] = cand_eval.latency_ms
+                    candidate["tokens_total"] = cand_eval.tokens_total
+                    candidate["metrics"] = dict(cand_eval.metrics)
+                    candidate["results"] = dict(cand_eval.results)
+                    candidate["traces"] = dict(cand_eval.traces)
+
+    if candidate["error"]:
+        candidate["what"] = candidate["what"] or f"rejected candidate ({candidate['error']})"
+        candidate["fixed"] = []
+        candidate["missed"] = list(candidate["predicted"])
+        candidate["regressed"] = []
+        candidate["score"] = None
+
+    emit_event(
+        trace_id,
+        new_span_id(),
+        parent_id=round_span,
+        route=composer_route,
+        intent="evolve:compose",
+        backend="nexus",
+        model=candidate["optimizer_model"] or spec.name,
+        quota_tier="ORCHESTRATOR",
+        status="FAIL" if candidate["error"] else "DONE",
+        step=(
+            f"composed sample: {candidate['error']}"
+            if candidate["error"]
+            else (
+                f"composed sample: score {candidate['score']:.4f}, "
+                f"fixed {len(candidate['fixed'])}, regressed {len(candidate['regressed'])}"
+            )
+        ),
+        prompt=composer_prompt,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        elapsed_ms=elapsed_ms,
+        error=candidate["error"][:500],
+        path=events_path,
+    )
+    return candidate
+
+
 def run_evolve_round(
     workspace: Path,
     spec: BenchmarkSpec,
@@ -2328,6 +2709,8 @@ def run_evolve_round(
     parallel_candidates: bool = False,
     pareto_path: Optional[Path] = None,
     errata_path: Optional[Path] = None,
+    compose_candidates: bool = False,
+    experience_dir: Optional[Path] = None,
 ) -> dict:
     """Run one propose/verify/select round and return a summary dict.
 
@@ -2411,8 +2794,24 @@ def run_evolve_round(
             and not scan_held_out_leaks(json.dumps(entry, ensure_ascii=False), spec)
         ][:6]
 
+        experience_md = ""
+        try:
+            loaded_experience = harness2.load_domain_experience(
+                spec.domain, experience_dir=experience_dir
+            )
+        except (OSError, ValueError, TypeError):
+            loaded_experience = ""
+        if loaded_experience and not scan_held_out_leaks(loaded_experience, spec):
+            experience_md = loaded_experience
+
+        sample_count = max(0, int(candidates_k))
+
         def _launch(sample_idx: int) -> dict:
             sample_route = active_explorers[(sample_idx - 1) % len(active_explorers)]
+            if sample_count >= 2:
+                track = "general" if sample_idx % 2 == 1 else "domain"
+            else:
+                track = "unified"
             return _run_candidate(
                 workspace=workspace,
                 spec=spec,
@@ -2436,9 +2835,10 @@ def run_evolve_round(
                 sandboxes_lock=sandboxes_lock,
                 trajectory_feedback=trajectory_feedback,
                 pareto_elites=pareto_elites,
+                track=track,
+                experience_md=experience_md,
             )
 
-        sample_count = max(0, int(candidates_k))
         if parallel_candidates and sample_count > 1 and not dry_run and optimizer_fn is None:
             with ThreadPoolExecutor(max_workers=min(4, sample_count)) as executor:
                 candidates = list(executor.map(_launch, range(1, sample_count + 1)))
@@ -2451,6 +2851,77 @@ def run_evolve_round(
             for cand in candidates
             if cand["scope_ok"] and not cand["error"] and not cand["regressed"]
         ]
+
+        # --- composer synthesis -------------------------------------------
+        if compose_candidates and not dry_run and len(valid) >= 2:
+            composer_prompt = build_composer_prompt(
+                ledger,
+                baseline,
+                valid,
+                editable_contents,
+                round_num=round_num,
+                domain=spec.domain,
+                policy_models=policy_models,
+                objective=obj,
+            )
+            # Held-out firewall applies to the Composer prompt as well.
+            _assert_no_held_out_leak(composer_prompt, spec)
+            raw_composite = ""
+            composer_tokens_in = composer_tokens_out = composer_elapsed_ms = 0
+            composer_model = ""
+            if optimizer_fn is not None:
+                raw_composite = str(optimizer_fn("composer", composer_prompt) or "")
+                composer_model = "optimizer_fn"
+                composer_tokens_in = max(1, len(composer_prompt) // 4)
+                composer_tokens_out = max(1, len(raw_composite) // 4)
+            else:
+                composer_result, _composer_error = _execute_route_span(
+                    trace_id,
+                    round_span,
+                    workspace,
+                    selector_route,
+                    composer_prompt,
+                    events_path=events_path,
+                    allow_fallback=allow_fallback,
+                    intent_label="evolve:compose",
+                )
+                if composer_result is not None:
+                    raw_composite = composer_result.output
+                    composer_model = composer_result.model
+                    composer_tokens_in = composer_result.tokens_in
+                    composer_tokens_out = composer_result.tokens_out
+                    composer_elapsed_ms = composer_result.elapsed_ms
+            composed_candidate = _run_composer_candidate(
+                workspace=workspace,
+                spec=spec,
+                policy=policy,
+                baseline=baseline,
+                round_num=round_num,
+                raw_output=raw_composite,
+                composer_prompt=composer_prompt,
+                trace_id=trace_id,
+                round_span=round_span,
+                composer_route=selector_route,
+                policy_routes=policy_routes,
+                repeats=repeats,
+                events_path=events_path,
+                allow_fallback=allow_fallback,
+                optimizer_fn=optimizer_fn,
+                sandboxes=sandboxes,
+                sandboxes_lock=sandboxes_lock,
+                tokens_in=composer_tokens_in,
+                tokens_out=composer_tokens_out,
+                elapsed_ms=composer_elapsed_ms,
+                optimizer_model=composer_model,
+            )
+            candidates.append(composed_candidate)
+            if (
+                composed_candidate["scope_ok"]
+                and not composed_candidate["error"]
+                and not composed_candidate["regressed"]
+            ):
+                valid.append(composed_candidate)
+
         round_pareto = compute_pareto_front(valid)
         winner: Optional[dict] = None
         selection_mode = "none"
@@ -2551,6 +3022,18 @@ def run_evolve_round(
                 sandbox_root, _tempdir = entry
                 _apply_sandbox_files(workspace, sandbox_root, winner["touched"], policy)
                 applied = True
+            try:
+                harness2.reflect_and_record_experience(
+                    domain=spec.domain,
+                    task=f"evolve:{spec.name}:r{round_num}",
+                    summary=str(winner.get("what") or promotion_reason),
+                    edits=list(winner.get("edits") or []),
+                    evidence=[promotion_reason],
+                    status="PASS",
+                    experience_dir=experience_dir,
+                )
+            except (OSError, ValueError, TypeError):
+                pass
 
         if valid:
             emit_event(
@@ -2684,17 +3167,34 @@ def run_evolve_loop(
     objective: str = "balanced",
     repeats: int = 1,
     explorer_routes: Optional[list[str]] = None,
-    parallel_candidates: bool = False,
+    parallel_candidates: Optional[bool] = None,
     pareto_path: Optional[Path] = None,
     errata_path: Optional[Path] = None,
+    compose_candidates: bool = False,
+    mode: str = "parallel",
+    experience_dir: Optional[Path] = None,
 ) -> dict:
     """Run ``rounds`` consecutive evolve rounds, saving the ledger each round.
 
     The first round starts at ``start_round`` when given, otherwise at one
-    past the highest round already recorded in the ledger.
+    past the highest round already recorded in the ledger.  ``mode`` chooses
+    the Harness² execution shape: ``parallel`` fans candidates out by default
+    when ``candidates_k > 1``, while ``sequential`` forces one-at-a-time
+    refinement.
     """
     workspace = Path(workspace)
     obj = normalize_objective(objective)
+    mode_key = str(mode or "parallel").strip().lower()
+    if mode_key not in ("parallel", "sequential"):
+        raise ValueError(
+            f"unknown mode '{mode}'; expected 'parallel' or 'sequential'"
+        )
+    if mode_key == "sequential":
+        effective_parallel = False
+    elif parallel_candidates is None:
+        effective_parallel = int(candidates_k) > 1
+    else:
+        effective_parallel = bool(parallel_candidates)
     if ledger is None:
         if sim_path is not None and Path(sim_path).is_file():
             ledger = sim.load_sim(Path(sim_path))
@@ -2728,9 +3228,11 @@ def run_evolve_loop(
             objective=obj,
             repeats=repeats,
             explorer_routes=explorer_routes,
-            parallel_candidates=parallel_candidates,
+            parallel_candidates=effective_parallel,
             pareto_path=pareto_path,
             errata_path=errata_path,
+            compose_candidates=compose_candidates,
+            experience_dir=experience_dir,
         )
         summaries.append(summary)
         if sim_path is not None:
@@ -2743,6 +3245,8 @@ def run_evolve_loop(
         "rounds_requested": count,
         "rounds_run": len(summaries),
         "objective": obj,
+        "mode": mode_key,
+        "compose_candidates": bool(compose_candidates),
         "rounds": summaries,
         "round_summaries": summaries,
         "promoted_rounds": [entry["round"] for entry in summaries if entry.get("promoted")],

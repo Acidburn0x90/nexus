@@ -450,7 +450,7 @@ def render_routes_table(
                 cfg.get("backend", "opencode"),
                 cfg.get("model", ""),
                 format_quota_badge(cfg.get("quota_tier", "FREE"), color=color),
-                cfg.get("description", ""),
+                str(cfg.get("description") or cfg.get("purpose") or ""),
             )
         )
 

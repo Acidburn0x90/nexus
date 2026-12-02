@@ -573,7 +573,7 @@ def front_desk_decide(
 
     def _run_llm_decision() -> tuple[Optional[dict], int, int, int, str]:
         route_catalog = ", ".join(
-            f"{k} ({v.get('model')}: {v.get('description', '')})"
+            f"{k} ({v.get('model')}: {str(v.get('description') or v.get('purpose') or '')})"
             for k, v in routes.items()
             if not is_explicit_only(k, v)
         )

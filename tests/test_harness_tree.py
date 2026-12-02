@@ -171,6 +171,39 @@ def test_user_layer_overrides_builtin_docs_and_skills(tmp_path: Path) -> None:
     assert set(tree.skills) == {"tdd-workflow", "root-cause-debug", "code-review"}
 
 
+def test_shared_user_skills_load_with_explicit_user_dir_and_keep_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / "shared-skills"
+    for name, description in (("shared-only", "shared"), ("demo", "user")):
+        path = shared / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n{description} body\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr("nexus.harness.USER_SKILLS_DIR", shared)
+
+    workspace = tmp_path / "ws"
+    workspace_skill = workspace / ".nexus" / "skills" / "demo" / "SKILL.md"
+    workspace_skill.parent.mkdir(parents=True)
+    workspace_skill.write_text(
+        "---\nname: demo\ndescription: workspace\n---\nworkspace body\n", encoding="utf-8"
+    )
+    overlay = tmp_path / "overlay"
+    overlay_skill = overlay / "skills" / "demo" / "SKILL.md"
+    overlay_skill.parent.mkdir(parents=True)
+    overlay_skill.write_text(
+        "---\nname: demo\ndescription: overlay\n---\noverlay body\n", encoding="utf-8"
+    )
+
+    tree = load_harness_tree(workspace, user_dir=NO_USER_DIR)
+    assert tree.skills["shared-only"].description == "shared"
+    assert tree.skills["demo"].description == "workspace"
+    overlaid = load_harness_tree(workspace, overlay_dir=overlay, user_dir=NO_USER_DIR)
+    assert overlaid.skills["demo"].description == "overlay"
+
+
 # ---------------------------------------------------------------------------
 # Symlink safety
 # ---------------------------------------------------------------------------
@@ -224,7 +257,7 @@ def test_discover_workspace_context_prefers_nexus_md_and_truncates(tmp_path: Pat
 
     assert text.startswith("N")
     assert text.endswith("... [truncated]")
-    assert len(text) <= 40 + len("\n... [truncated]")
+    assert len(text) <= 40
     assert "agents rules" not in text
 
 
@@ -433,8 +466,10 @@ def test_compose_context_plan_vs_build_and_bounded() -> None:
     assert "## Memory" in build
     assert "- tdd-workflow:" in build
     assert "load_skill" in build
-    assert "- explorer (plan)" in build
-    assert "verify_quick.sh" in build
+    assert "Subagents: builder(build/code), explorer(plan/triage), reviewer(plan/reason)" in build
+    assert "| Scripts: verify_quick.sh" in build
+    assert "send_file" in build
+    assert "exit 0" in build
 
     assert len(build) < 2500
     assert len(plan) < 2500

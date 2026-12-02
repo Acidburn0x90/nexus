@@ -43,6 +43,11 @@ DEFAULT_SYSTEM_PERSONA = (
     "and open-model efficiency without over-engineering."
 )
 
+PLAN_MODE_DIRECTIVE = (
+    "[AGENT MODE: PLAN — READ-ONLY. Inspect and analyze only; do not modify files "
+    "or run mutating commands.]"
+)
+
 
 @dataclass
 class EntityProfile:
@@ -354,12 +359,20 @@ def compose_entity_prompt(
     system_persona: str = "",
     handoff_context: str = "",
     include_handoff: bool = True,
+    agent_mode: str = "build",
+    harness_context: str = "",
 ) -> str:
     """Prepend persona and/or handoff context only when present; else return `prompt` verbatim."""
     blocks: list[str] = []
+    harness = (harness_context or "").strip()
+    mode = str(agent_mode or "build").strip().lower()
+    if mode == "plan" and not harness:
+        blocks.append(PLAN_MODE_DIRECTIVE)
     persona = (system_persona or "").strip()
     if persona:
         blocks.append(f"[Nexus System Persona]\n{persona}")
+    if harness:
+        blocks.append(harness)
     handoff = (handoff_context or "").strip()
     if include_handoff and handoff:
         blocks.append(handoff)

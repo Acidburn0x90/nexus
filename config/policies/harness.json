@@ -1,0 +1,28 @@
+{
+  "editable_files": [
+    "config/routes.json"
+  ],
+  "editable_dirs": [
+    "config/harness",
+    "config/profiles"
+  ],
+  "locked_files": [
+    "nexus/sim.py",
+    "nexus/evolve.py",
+    "nexus/drops.py",
+    "nexus/assay.py",
+    "nexus/errata.py",
+    "nexus/contract.py",
+    "nexus/harness.py",
+    "nexus/harness2.py",
+    "nexus/tools.py",
+    "config/harness/hooks.json",
+    "config/sim_policy.json",
+    "config/policies",
+    "config/evals",
+    "tests",
+    ".git",
+    ".env"
+  ],
+  "max_file_bytes": 524288
+}

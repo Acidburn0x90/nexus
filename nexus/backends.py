@@ -1087,9 +1087,17 @@ def execute_route(
     handoff_context: str = "",
     profile: str = "",
     routes_path: Optional[Path] = None,
+    agent_mode: str = "build",
+    harness_overlay: Optional[Path] = None,
+    use_harness_context: bool = False,
+    max_tool_rounds: int = 12,
     _fallback_depth: int = 0,
 ) -> ExecutionResult:
     """Execute a single delegated span against its configured harness backend."""
+    from nexus.entity import PLAN_MODE_DIRECTIVE, compose_entity_prompt
+    from nexus.harness import compose_harness_context, load_harness_tree, run_hooks
+    from nexus.tools import execute_tool_call, get_tool_schemas, normalize_agent_mode
+
     span_id = span_id or new_span_id()
     backend = route_cfg.get("backend", "opencode")
     model = route_cfg.get("model", "opencode/deepseek-v4.1-flash-free")
@@ -1097,22 +1105,56 @@ def execute_route(
     quota_tier = route_cfg.get("quota_tier", "FREE")
     timeout_s = float(route_cfg.get("timeout_s", 120))
     t0 = time.monotonic()
+    try:
+        agent_mode = normalize_agent_mode(agent_mode)
+    except ValueError:
+        agent_mode = "build"
+    workdir = Path(str(route_cfg.get("workdir") or os.getcwd())).expanduser()
+
+    active_tree = None
+    needs_harness = bool(
+        use_harness_context
+        or harness_overlay is not None
+        or agent_mode == "plan"
+        or (
+            backend in ("openai-compat", "colibri", "ollama")
+            and route_cfg.get("tools") is not False
+        )
+    )
+    if needs_harness:
+        try:
+            active_tree = load_harness_tree(workdir, overlay_dir=harness_overlay)
+        except OSError:
+            active_tree = None
+
+    harness_context = ""
+    if active_tree is not None and (use_harness_context or harness_overlay is not None):
+        try:
+            harness_context = compose_harness_context(
+                active_tree,
+                agent_mode=agent_mode,
+                workspace=workdir,
+                include_workspace_context=use_harness_context,
+            )
+        except Exception:
+            harness_context = ""
 
     sq_ctx = ""
     if inject_square and not dry_run:
         sq_ctx = format_square_context(limit=5, square_path=square_path, board_path=board_path)
     effective_prompt = f"{sq_ctx}\n{prompt}" if sq_ctx else prompt
-    if system_persona or handoff_context:
-        from nexus.entity import compose_entity_prompt
-
+    if system_persona or handoff_context or harness_context:
         subprocess_prompt = compose_entity_prompt(
             effective_prompt,
             system_persona=system_persona,
             handoff_context=handoff_context,
             include_handoff=bool(handoff_context) and not session_id,
+            harness_context=harness_context,
         )
     else:
         subprocess_prompt = effective_prompt
+    if agent_mode == "plan" and not harness_context:
+        subprocess_prompt = f"{PLAN_MODE_DIRECTIVE}\n\n{subprocess_prompt}"
 
     _emit(
         trace_id,
@@ -1182,6 +1224,40 @@ def execute_route(
             tokens_out=max(1, len(out) // 4),
             elapsed_ms=elapsed_ms,
         )
+
+    if active_tree is not None and getattr(active_tree, "hooks", None):
+        prompt_hooks = active_tree.hooks.get("UserPromptSubmit") or []
+        if prompt_hooks:
+            outcome = run_hooks(
+                active_tree,
+                "UserPromptSubmit",
+                {"route": route_key, "prompt": prompt[:500], "agent_mode": agent_mode},
+                workspace=workdir,
+            )
+            if not outcome.allowed:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                err_msg = f"Blocked by UserPromptSubmit hook: {outcome.reason}"
+                _emit(
+                    trace_id,
+                    span_id,
+                    parent_id=parent_id,
+                    route=route_key,
+                    intent=intent,
+                    backend=backend,
+                    model=model,
+                    quota_tier=quota_tier,
+                    status="FAIL",
+                    step="blocked by UserPromptSubmit hook",
+                    elapsed_ms=elapsed_ms,
+                    error=err_msg,
+                    profile=profile,
+                    events_path=events_path,
+                    on_event=on_event,
+                )
+                return ExecutionResult(
+                    trace_id, span_id, route_key, backend, model, quota_tier,
+                    "FAIL", "", 0, 0, elapsed_ms, err_msg,
+                )
 
     missing = _require_binary(backend)
     if missing:
@@ -1405,6 +1481,10 @@ def execute_route(
                 handoff_context=handoff_context,
                 profile=profile,
                 routes_path=routes_path,
+                agent_mode=agent_mode,
+                harness_overlay=harness_overlay,
+                use_harness_context=use_harness_context,
+                max_tool_rounds=max_tool_rounds,
                 _fallback_depth=_fallback_depth + 1,
             )
 
@@ -1690,7 +1770,15 @@ def execute_route(
                 req_headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
 
                 messages: list[dict] = []
-                sys_parts = [part for part in ((system_persona or "").strip(), sq_ctx.strip()) if part]
+                sys_parts = [
+                    part
+                    for part in (
+                        (system_persona or "").strip(),
+                        harness_context.strip(),
+                        sq_ctx.strip(),
+                    )
+                    if part
+                ]
                 if sys_parts:
                     messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
                 if history_messages:
@@ -1738,8 +1826,10 @@ def execute_route(
                 saw_tool_after_call = False
                 a_t0 = time.monotonic()
                 deadline = a_t0 + max(0.1, a_timeout_s)
+                hard_deadline = a_t0 + max(0.1, a_timeout_s) * 2.0
+                tools_disabled = False
 
-                for _round in range(4):
+                for _round in range(max(1, int(max_tool_rounds))):
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
@@ -1750,8 +1840,18 @@ def execute_route(
                     body: dict[str, Any] = {"model": a_model, "messages": messages, "stream": True}
                     if a_kind == "ollama" and resolved_think is not None:
                         body["think"] = resolved_think
-                    if attempt_cfg.get("tools") is not False:
-                        body["tools"] = [SEND_FILE_TOOL_SCHEMA]
+                    if attempt_cfg.get("tools") is not False and not tools_disabled:
+                        if attempt_cfg.get("tool_set") == "drop_only":
+                            body["tools"] = [SEND_FILE_TOOL_SCHEMA]
+                        else:
+                            schemas = get_tool_schemas(agent_mode=agent_mode)
+                            if agent_mode == "build":
+                                schemas = [SEND_FILE_TOOL_SCHEMA] + [
+                                    schema
+                                    for schema in schemas
+                                    if (schema.get("function") or {}).get("name") != "send_file"
+                                ]
+                            body["tools"] = schemas
                     payload = json.dumps(body).encode("utf-8")
 
                     round_chunks: list[str] = []
@@ -1828,6 +1928,27 @@ def execute_route(
                     round_calls = ollama_calls if a_kind == "ollama" else _finalize_openai_compat_calls(openai_compat_slots)
                     if round_calls:
                         saw_first_byte = True
+                    if (
+                        not round_calls
+                        and not saw_first_byte
+                        and errors
+                        and "tools" in body
+                        and not tools_disabled
+                    ):
+                        joined = " ".join(errors).lower()
+                        if re.search(r"\b(400|404|422)\b", joined) and any(
+                            marker in joined
+                            for marker in (
+                                "tool",
+                                "function",
+                                "endpoints",
+                                "does not support",
+                                "unsupported",
+                            )
+                        ):
+                            tools_disabled = True
+                            errors.clear()
+                            continue
                     if cancelled or timed_out or (errors and not round_calls) or not round_calls:
                         break
 
@@ -1850,7 +1971,24 @@ def execute_route(
                     )
                     for tc in round_calls:
                         t_name = tc["name"] or "send_file"
-                        tool_res, summary = _run_drop_tool_call(tc, drop_dir=drop_dir)
+                        tool_res, summary = execute_tool_call(
+                            tc,
+                            workspace=workdir,
+                            agent_mode=agent_mode,
+                            drop_dir=drop_dir,
+                            harness_tree=active_tree,
+                        )
+                        if (
+                            t_name == "send_file"
+                            and tool_res.get("ok")
+                            and tool_res.get("executable")
+                            and "+x" not in summary
+                        ):
+                            relative = tool_res.get("relative") or tool_res.get("path") or ""
+                            summary = (
+                                f"send_file · {relative} "
+                                f"({tool_res.get('bytes', 0)} B, +x)"
+                            )
                         nonlocal tool_count
                         tool_count += 1
                         think_printer.flush()
@@ -1886,6 +2024,9 @@ def execute_route(
                             tool_msg["tool_call_id"] = tc["id"]
                         messages.append(tool_msg)
                     saw_tool_after_call = True
+                    deadline = min(
+                        hard_deadline, max(deadline, time.monotonic() + 30.0)
+                    )
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 attempt_ms = (time.monotonic() - a_t0) * 1000.0
