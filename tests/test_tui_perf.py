@@ -833,3 +833,28 @@ def test_webui_centering_empty_vertical_and_routing_pill_visibility(
             assert no_exception(app)
 
     asyncio.run(scenario())
+
+
+def test_on_unmount_cancels_in_flight_requests(tmp_path: Path) -> None:
+    """Closing the TUI sets every cancel event so background requests stop cleanly."""
+    async def scenario() -> tuple[threading.Event, threading.Event]:
+        app = make_app(tmp_path)
+        single_event = threading.Event()
+        session_event = threading.Event()
+        async with app.run_test(size=(100, 30)) as pilot:
+            assert await wait_until(pilot, lambda: bool(app.query(HomeHero)), 2.0)
+            app._cancel_events["ses_pending"] = session_event
+            app._cancel_event = single_event  # type: ignore[attr-defined]
+            assert single_event.is_set() is False
+            assert session_event.is_set() is False
+
+            app.on_unmount()
+            assert single_event.is_set() is True
+            assert session_event.is_set() is True
+        return single_event, session_event
+
+    single_event, session_event = asyncio.run(scenario())
+    # The real Textual teardown also leaves them set (idempotent).
+    assert single_event.is_set() is True
+    assert session_event.is_set() is True
+

@@ -409,6 +409,17 @@ class NexusApp(App[None]):
         self._focus_composer()
 
     def on_unmount(self) -> None:
+        # Cancel every in-flight request so background workers stop at the next
+        # checkpoint instead of hanging on a closed connection.
+        pending_events = list(self._cancel_events.values())
+        single_event = getattr(self, "_cancel_event", None)
+        if single_event is not None:
+            pending_events.append(single_event)
+        for event in pending_events:
+            try:
+                event.set()
+            except Exception:  # pragma: no cover - a broken event must not block shutdown
+                pass
         if self._sidebar_tree_timer is not None:
             try:
                 self._sidebar_tree_timer.stop()
@@ -2087,6 +2098,7 @@ class NexusApp(App[None]):
                 use_llm=use_llm,
                 timeout_s=15.0,
                 cancel_event=cancel_event,
+                last_route=getattr(session, "last_route", None),
             )
         except KeyError as exc:
             self._ui(self._task_failed, session_id, str(exc))

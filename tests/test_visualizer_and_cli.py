@@ -997,6 +997,58 @@ def test_run_subprocess_bounded_streams_stdout_lines() -> None:
     assert "a" in out and "c" in out
 
 
+def test_run_subprocess_bounded_activity_extends_only_while_output_flows() -> None:
+    """Active tool output extends the deadline; a silent child still dies on time."""
+    import time as _time
+
+    from nexus.backends import _run_subprocess_bounded
+
+    chatty = "import time\nfor _ in range(8):\n    print('tick', flush=True)\n    time.sleep(0.15)\n"
+    started = _time.monotonic()
+    rc, out, err, timed_out = _run_subprocess_bounded(
+        [sys.executable, "-c", chatty],
+        0.4,
+        activity_extend_s=0.6,
+        max_timeout_s=2.0,
+    )
+    elapsed = _time.monotonic() - started
+    assert rc == 0 and timed_out is False, (rc, timed_out, err)
+    assert elapsed > 0.4, f"the child should outlive the base timeout, took {elapsed:.2f}s"
+    assert "tick" in out
+
+    started = _time.monotonic()
+    rc, out, err, timed_out = _run_subprocess_bounded(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        0.4,
+        activity_extend_s=0.6,
+        max_timeout_s=2.0,
+    )
+    elapsed = _time.monotonic() - started
+    assert timed_out is True
+    assert rc != 0
+    assert elapsed < 2.0, f"a silent child must die at the base timeout, took {elapsed:.2f}s"
+
+
+def test_run_subprocess_bounded_hard_cap_stops_endless_chatty_child() -> None:
+    """An endless stream cannot push the deadline past `max_timeout_s`."""
+    import time as _time
+
+    from nexus.backends import _run_subprocess_bounded
+
+    script = "import time\nwhile True:\n    print('tick', flush=True)\n    time.sleep(0.05)\n"
+    started = _time.monotonic()
+    rc, out, err, timed_out = _run_subprocess_bounded(
+        [sys.executable, "-c", script],
+        0.4,
+        activity_extend_s=0.6,
+        max_timeout_s=1.0,
+    )
+    elapsed = _time.monotonic() - started
+    assert timed_out is True
+    assert rc != 0
+    assert 0.8 <= elapsed < 5.0, f"hard cap fired at {elapsed:.2f}s"
+
+
 def test_cli_global_flags_survive_subcommand_parsing(tmp_path: Path) -> None:
     """`nexus --dry-run run ...` must stay a dry run — subparsers cannot clobber globals."""
     bin_path = PROJECT_ROOT / "bin" / "nexus"

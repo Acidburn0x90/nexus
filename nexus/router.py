@@ -28,6 +28,12 @@ _HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ROUTE_PREFIX_RE = re.compile(r"^\s*@([A-Za-z0-9_.-]+)\s*")
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9_'+-]*")
 _JSON_OBJ_RE = re.compile(r"\{[^{}]*\}")
+# A short follow-up ("proceed", "keep going") refers to the task already in
+# flight, so it must never be re-classified as a fresh simple question.
+_CONTINUATION_RE = re.compile(
+    r"^\s*(?:proceed|continue|keep\s+going|go\s+ahead|resume|go\s+on|finish(?:\s+it)?|do\s+it|yes|yep|ok|okay|sure|next|try\s+again|retry|more|expand|elaborate)[.!?]*\s*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -308,8 +314,16 @@ _FAST_QA_PATH_RE = re.compile(
 )
 
 
+def _is_continuation_prompt(prompt: str) -> bool:
+    """Return True for a short follow-up that continues the previous task."""
+    return bool(_CONTINUATION_RE.match(prompt or ""))
+
+
 def _is_simple_qa_prompt(prompt: str) -> bool:
     clean = (prompt or "").strip()
+    if _is_continuation_prompt(clean):
+        # Continuations inherit the route of the task they continue.
+        return False
     if not clean or len(clean) > 280 or "```" in clean:
         return False
     if _FAST_QA_PATH_RE.search(clean) or _FAST_QA_ACTION_RE.search(clean):
@@ -321,12 +335,15 @@ def resolve_route(
     prompt: str,
     explicit_route: Optional[str] = None,
     routes_data: Optional[dict] = None,
+    *,
+    last_route: Optional[str] = None,
 ) -> tuple[str, dict, str]:
     """Resolve a prompt to (route_key, route_config, cleaned_prompt).
 
     Precedence: explicit flag, then a leading `@route` prefix, then keyword
-    scoring, then optional `fast_qa_route`, then the configured default. Unknown
-    explicit keys raise KeyError so a typo can never silently fall back.
+    scoring, then a continuation of `last_route`, then optional
+    `fast_qa_route`, then the configured default. Unknown explicit keys raise
+    KeyError so a typo can never silently fall back.
     """
     data = routes_data if routes_data is not None else load_routes()
     routes = data.get("routes", {})
@@ -359,9 +376,14 @@ def resolve_route(
             best_key, best_score, best_rank = key, score, rank
 
     if best_score == 0:
-        fast_key = str(data.get("fast_qa_route") or "").strip()
-        if fast_key and fast_key in routes and _is_simple_qa_prompt(prompt):
-            best_key = fast_key
+        if _is_continuation_prompt(prompt) and last_route and last_route in routes:
+            # A continuation stays with the task in flight. Checked before
+            # `fast_qa_route` so "proceed" can never jump to a tool-less route.
+            best_key = last_route
+        else:
+            fast_key = str(data.get("fast_qa_route") or "").strip()
+            if fast_key and fast_key in routes and _is_simple_qa_prompt(prompt):
+                best_key = fast_key
 
     return best_key, dict(routes.get(best_key, {})), prompt
 
@@ -425,9 +447,11 @@ def _fallback_decision(
     data: dict,
     decision_model: str,
     reason: str = "",
+    *,
+    last_route: Optional[str] = None,
 ) -> OrchestratorDecision:
     """Deterministic keyword fallback used whenever the LLM path is skipped or fails."""
-    route_key, route_cfg, cleaned = resolve_route(prompt, routes_data=data)
+    route_key, route_cfg, cleaned = resolve_route(prompt, routes_data=data, last_route=last_route)
     return OrchestratorDecision(
         orchestrator="opencode",
         route_key=route_key,
@@ -455,7 +479,9 @@ def _http_front_desk_call(
         {
             "model": model,
             "messages": [{"role": "user", "content": classifier_prompt}],
-            "max_tokens": 96,
+            # Reasoning models spend tokens on hidden reasoning before they emit
+            # `content`; 96 tokens truncated them to an empty reply.
+            "max_tokens": 512,
             "temperature": 0.0,
             "stream": False,
         }
@@ -468,9 +494,22 @@ def _http_front_desk_call(
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     content = ""
     choices = data.get("choices") or []
+    msg: dict = {}
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         msg = choices[0].get("message") or {}
         content = str(msg.get("content") or choices[0].get("text") or "").strip()
+    if not content and isinstance(msg, dict):
+        # OpenRouter/OmniRoute reasoning models may return the JSON inside a
+        # reasoning field with an empty `content`; recover it instead of
+        # reporting an empty decision.
+        for key in ("reasoning_content", "reasoning"):
+            raw = msg.get(key)
+            if not isinstance(raw, str) or not raw:
+                continue
+            match = _JSON_OBJ_RE.search(raw)
+            if match:
+                content = match.group(0)
+                break
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     tok_in = int(usage.get("prompt_tokens") or 0)
     tok_out = int(usage.get("completion_tokens") or 0)
@@ -487,6 +526,7 @@ def front_desk_decide(
     cancel_event: Optional[threading.Event] = None,
     shadow_mode: Optional[bool] = None,
     shadow_log_path: Optional[Path] = None,
+    last_route: Optional[str] = None,
 ) -> OrchestratorDecision:
     """Front-facing free decision model that selects which orchestrator takes charge."""
     data = routes_data if routes_data is not None else load_routes()
@@ -510,9 +550,26 @@ def front_desk_decide(
             elapsed_ms=1,
         )
 
+    # 1b. A short continuation inherits the route of the task already in flight.
+    if (
+        explicit_route is None
+        and not _ROUTE_PREFIX_RE.match(prompt)
+        and last_route in routes
+        and _is_continuation_prompt(prompt)
+    ):
+        return _fallback_decision(
+            prompt,
+            data,
+            decision_model,
+            reason=f"continuation -> @{last_route}",
+            last_route=last_route,
+        )
+
     # 2. Query the front-facing free decision model (direct HTTP if configured, else OpenCode)
     if cancel_event is not None and cancel_event.is_set():
-        return _fallback_decision(prompt, data, decision_model, "cancelled before decision")
+        return _fallback_decision(
+            prompt, data, decision_model, "cancelled before decision", last_route=last_route
+        )
 
     def _run_llm_decision() -> tuple[Optional[dict], int, int, int, str]:
         route_catalog = ", ".join(
@@ -549,7 +606,7 @@ def front_desk_decide(
                     active_model,
                     classifier_prompt,
                     api_key=api_key,
-                    timeout_s=min(float(timeout_s), 5.0),
+                    timeout_s=min(float(timeout_s), 10.0),
                 )
             except Exception:
                 raw_reply = ""
@@ -592,7 +649,7 @@ def front_desk_decide(
     if use_llm:
         is_shadow = bool(data.get("decision_shadow")) if shadow_mode is None else bool(shadow_mode)
         if is_shadow:
-            kw_dec = _fallback_decision(prompt, data, decision_model)
+            kw_dec = _fallback_decision(prompt, data, decision_model, last_route=last_route)
 
             def _record_shadow() -> None:
                 try:
@@ -607,8 +664,10 @@ def front_desk_decide(
                     record_shadow_decision(
                         prompt=prompt,
                         keyword_route=kw_dec.route_key,
-                        llm_route=llm_route or kw_dec.route_key,
-                        agreed=bool(llm_route == kw_dec.route_key),
+                        # Log what the model actually said. Substituting the
+                        # keyword route here fabricated agreement rows.
+                        llm_route=llm_route,
+                        agreed=bool(llm_route and llm_route == kw_dec.route_key),
                         elapsed_ms=elapsed_ms,
                         decision_model=active_model,
                         path=shadow_log_path,
@@ -624,12 +683,14 @@ def front_desk_decide(
 
         parsed, tok_in, tok_out, elapsed_ms, active_model = _run_llm_decision()
         if cancel_event is not None and cancel_event.is_set():
-            return _fallback_decision(prompt, data, decision_model, "cancelled before decision")
+            return _fallback_decision(
+                prompt, data, decision_model, "cancelled before decision", last_route=last_route
+            )
         if isinstance(parsed, dict):
             orch = str(parsed.get("orchestrator", "opencode")).lower()
             chosen_route = str(parsed.get("route", "code")).lstrip("@")
             if chosen_route not in routes or is_explicit_only(chosen_route, routes[chosen_route]):
-                chosen_route = resolve_route(prompt, routes_data=data)[0]
+                chosen_route = resolve_route(prompt, routes_data=data, last_route=last_route)[0]
             reason = str(parsed.get("reason") or f"delegated to @{chosen_route}")[:80]
             return OrchestratorDecision(
                 orchestrator="council" if orch == "council" else "opencode",
@@ -645,4 +706,4 @@ def front_desk_decide(
             )
 
     # 3. Fast deterministic keyword fallback
-    return _fallback_decision(prompt, data, decision_model)
+    return _fallback_decision(prompt, data, decision_model, last_route=last_route)

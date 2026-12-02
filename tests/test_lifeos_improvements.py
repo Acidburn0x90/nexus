@@ -49,7 +49,7 @@ from nexus.evolve import (
     evaluate_split,
     run_evolve_round,
 )
-from nexus.router import front_desk_decide, load_routes, resolve_route
+from nexus.router import _is_simple_qa_prompt, front_desk_decide, load_routes, resolve_route
 from nexus.sessions import TranscriptItem
 from nexus import sim
 
@@ -355,6 +355,160 @@ def test_router_http_front_desk_shadow_and_fast_qa(monkeypatch, tmp_path: Path) 
         code_key, _, _ = resolve_route("edit nexus/router.py to handle empty prompts", routes_data=base_routes)
         assert qa_key == "omni"
         assert code_key == "code"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_router_continuation_inherits_last_route(monkeypatch) -> None:
+    """A short "proceed" continues `last_route` instead of hitting `fast_qa_route`."""
+    base_routes = load_routes(ROUTES_PATH)
+    base_routes["routes"]["omni"] = {
+        "backend": "openai-compat",
+        "endpoint": "http://127.0.0.1:9/v1/chat/completions",
+        "model": "openrouter/openrouter/free",
+        "quota_tier": "FREE",
+        "explicit_only": True,
+    }
+    base_routes["fast_qa_route"] = "omni"
+
+    def _no_subprocess(*_args, **_kwargs):
+        raise AssertionError("a continuation must not spawn the decision model")
+
+    monkeypatch.setattr(backends, "_run_subprocess_bounded", _no_subprocess)
+
+    assert _is_simple_qa_prompt("proceed") is False
+    assert _is_simple_qa_prompt("  Keep going!  ") is False
+    assert _is_simple_qa_prompt("What is the capital of France?") is True
+
+    decision = front_desk_decide(
+        "proceed", routes_data=base_routes, use_llm=True, last_route="reason"
+    )
+    assert decision.route_key == "reason"
+    assert decision.reason == "continuation -> @reason"
+
+    # Without a last route, the fast Q&A route still answers a fresh question.
+    qa_key, _, _ = resolve_route("What is the capital of France?", routes_data=base_routes)
+    assert qa_key == "omni"
+    # An explicit last route wins over fast Q&A for continuations.
+    cont_key, _, _ = resolve_route("Proceed.", routes_data=base_routes, last_route="reason")
+    assert cont_key == "reason"
+    # A continuation with no prior task keeps the deterministic default.
+    bare_dec = front_desk_decide("proceed", routes_data=base_routes, use_llm=False)
+    assert bare_dec.route_key not in ("omni",)
+
+
+def test_shadow_log_records_honest_llm_route(monkeypatch, tmp_path: Path) -> None:
+    """Empty model output logs `llm_route == ""`; reasoning JSON is recovered."""
+    payload_box: dict[str, dict] = {"body": {"choices": [{"message": {"content": ""}}]}}
+    calls: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0"))
+            calls.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            payload = json.dumps(payload_box["body"]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_routes = load_routes(ROUTES_PATH)
+        base_routes["routes"]["omni"] = {
+            "backend": "openai-compat",
+            "endpoint": f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions",
+            "model": "openrouter/openrouter/free",
+            "quota_tier": "FREE",
+            "explicit_only": True,
+        }
+        base_routes["decision_route"] = "omni"
+        base_routes["fast_qa_route"] = "omni"
+
+        monkeypatch.setattr(
+            backends,
+            "_run_subprocess_bounded",
+            lambda *a, **k: pytest.fail("should use the HTTP front desk"),
+        )
+
+        empty_log = tmp_path / "shadow_empty.jsonl"
+        kw_dec = front_desk_decide(
+            "audit security vulnerability",
+            routes_data=base_routes,
+            use_llm=True,
+            shadow_mode=True,
+            shadow_log_path=empty_log,
+        )
+        assert kw_dec.route_key == "reason"
+        rows = [json.loads(line) for line in empty_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert rows[-1]["keyword_route"] == "reason"
+        # Honest calibration: no fabricated agreement with the keyword route.
+        assert rows[-1]["llm_route"] == ""
+        assert rows[-1]["agreed"] is False
+        assert calls[-1]["max_tokens"] == 512
+
+        reasoning_log = tmp_path / "shadow_reasoning.jsonl"
+        payload_box["body"] = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "reasoning_content": (
+                            'Weighing options. {"orchestrator":"opencode","route":"reason",'
+                            '"take_charge":true,"reason":"security audit"} Done.'
+                        ),
+                    }
+                }
+            ]
+        }
+        front_desk_decide(
+            "audit security vulnerability",
+            routes_data=base_routes,
+            use_llm=True,
+            shadow_mode=True,
+            shadow_log_path=reasoning_log,
+        )
+        rows = [
+            json.loads(line)
+            for line in reasoning_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert rows[-1]["llm_route"] == "reason"
+        assert rows[-1]["agreed"] is True
+
+        # `reasoning` (not only `reasoning_content`) is also recovered.
+        payload_box["body"] = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "reasoning": '{"orchestrator":"opencode","route":"reason","take_charge":true}',
+                    }
+                }
+            ]
+        }
+        plain_reasoning_log = tmp_path / "shadow_reasoning_plain.jsonl"
+        front_desk_decide(
+            "audit security vulnerability",
+            routes_data=base_routes,
+            use_llm=True,
+            shadow_mode=True,
+            shadow_log_path=plain_reasoning_log,
+        )
+        rows = [
+            json.loads(line)
+            for line in plain_reasoning_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert rows[-1]["llm_route"] == "reason"
+        assert rows[-1]["agreed"] is True
     finally:
         srv.shutdown()
         srv.server_close()

@@ -1344,6 +1344,7 @@ def dispatch_with_front_desk(
             explicit_route=explicit_route,
             routes_data=active_routes_data,
             use_llm=(use_llm_decision and not dry_run and explicit_route is None),
+            last_route=last_route,
         )
     except KeyError as exc:
         print(f"nexus: {exc}", file=sys.stderr)

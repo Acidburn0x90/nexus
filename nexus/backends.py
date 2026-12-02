@@ -828,13 +828,26 @@ def _read_http_response(
         sink.put(None)
 
 
-def _pump(stream, sink: list[str], on_line: Optional[Callable[[str], None]], stop: threading.Event) -> None:
-    """Drain a child pipe into `sink`, feeding `on_line` as data arrives."""
+def _pump(
+    stream,
+    sink: list[str],
+    on_line: Optional[Callable[[str], None]],
+    stop: threading.Event,
+    activity_ts: Optional[list[float]] = None,
+) -> None:
+    """Drain a child pipe into `sink`, feeding `on_line` as data arrives.
+
+    `activity_ts`, when given, is a one-element list updated with the current
+    monotonic time for every line read, so the waiter can distinguish a slow
+    but active child from a stuck one.
+    """
     try:
         for line in stream:
             if stop.is_set():
                 break
             sink.append(line)
+            if activity_ts is not None:
+                activity_ts[0] = time.monotonic()
             if on_line is not None:
                 on_line(line)
     except (OSError, ValueError):
@@ -851,6 +864,9 @@ def _run_subprocess_bounded(
     timeout_s: float,
     on_stdout_line: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    *,
+    activity_extend_s: float = 0.0,
+    max_timeout_s: Optional[float] = None,
 ) -> tuple[int, str, str, bool]:
     """Run a subprocess in its own process group with a wall-clock timeout that actually fires.
 
@@ -858,6 +874,11 @@ def _run_subprocess_bounded(
     deadlock the wait: the deadline and the optional cancel event are enforced by
     polling `proc.wait()` in short slices, not by the arrival of the next stdout line.
     ``timed_out`` is True only for a wall-clock timeout; a cancellation returns False.
+
+    When ``activity_extend_s`` is positive, every line of child output pushes the
+    soft deadline out by that many seconds, capped as a hard wall-clock limit by
+    ``max_timeout_s``. A long tool-calling turn therefore survives past
+    ``timeout_s`` while an idle child is still killed on time.
     """
     proc = subprocess.Popen(
         argv,
@@ -870,9 +891,28 @@ def _run_subprocess_bounded(
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     stop = threading.Event()
+    started = time.monotonic()
+    base_timeout = max(0.1, timeout_s)
+    deadline = started + base_timeout
+    hard_cap = (
+        started + max(base_timeout, float(max_timeout_s))
+        if max_timeout_s is not None
+        else deadline
+    )
+    activity_ts = [started]
     readers = [
-        threading.Thread(target=_pump, args=(proc.stdout, stdout_lines, on_stdout_line, stop), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, stderr_lines, None, stop), daemon=True),
+        threading.Thread(
+            target=_pump,
+            args=(proc.stdout, stdout_lines, on_stdout_line, stop),
+            kwargs={"activity_ts": activity_ts},
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_pump,
+            args=(proc.stderr, stderr_lines, None, stop),
+            kwargs={"activity_ts": activity_ts},
+            daemon=True,
+        ),
     ]
     for reader in readers:
         reader.start()
@@ -880,12 +920,20 @@ def _run_subprocess_bounded(
     timed_out = False
     cancelled = False
     try:
-        deadline = time.monotonic() + max(0.1, timeout_s)
         while proc.poll() is None:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
-                timed_out = True
-                break
+                if (
+                    activity_extend_s > 0
+                    and now < hard_cap
+                    and (now - activity_ts[0]) < activity_extend_s
+                ):
+                    deadline = min(hard_cap, activity_ts[0] + activity_extend_s)
+                    remaining = deadline - now
+                if remaining <= 0:
+                    timed_out = True
+                    break
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
@@ -1446,11 +1494,20 @@ def execute_route(
                                 file=sys.stderr,
                             )
 
+                sub_kwargs: dict[str, Any] = {}
+                if timeout_s >= 60.0:
+                    # A long tool-calling turn keeps making progress after the
+                    # nominal timeout; allow one idle window per fresh output
+                    # line, bounded by a hard cap so a hung child still dies.
+                    sub_kwargs["activity_extend_s"] = 60.0
+                    sub_kwargs["max_timeout_s"] = min(max(timeout_s * 2.5, timeout_s), 900.0)
                 if cancel_event is None:
-                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(argv, timeout_s, _on_line)
+                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                        argv, timeout_s, _on_line, **sub_kwargs
+                    )
                 else:
                     rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
-                        argv, timeout_s, _on_line, cancel_event=cancel_event
+                        argv, timeout_s, _on_line, cancel_event=cancel_event, **sub_kwargs
                     )
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 stream = _parse_opencode_json_stream(out_raw)
