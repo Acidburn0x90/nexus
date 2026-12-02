@@ -44,8 +44,14 @@ def build_assay_receipt(
     stages: list[dict],
     evaluator_version: str = "1.0",
     target: str = "",
+    contrastive: bool = False,
 ) -> dict:
-    """Construct a byte-bound receipt; unmeasured stage sets never claim PASS."""
+    """Construct a byte-bound receipt; unmeasured stage sets never claim PASS.
+
+    `contrastive=True` relabels a fully-passing receipt as `CONTRASTIVE_PASS`:
+    an honest distinction between a deterministic verifier win (`PASS`) and a
+    verifier-free behavioral contrast win adopted by a contrastive composer.
+    """
     raw = _subject_bytes(subject)
     digest = hashlib.sha256(raw).hexdigest()
     normalized_stages: list[dict] = []
@@ -79,7 +85,7 @@ def build_assay_receipt(
     if total == 0:
         status = "UNMEASURED"
     elif passed == total and not had_error:
-        status = "PASS"
+        status = "CONTRASTIVE_PASS" if contrastive else "PASS"
     else:
         status = "FAIL"
 
@@ -95,6 +101,7 @@ def build_assay_receipt(
         "passed": passed,
         "total": total,
         "stages": normalized_stages,
+        "contrastive": bool(contrastive),
     }
 
 
