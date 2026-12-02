@@ -41,3 +41,7 @@ native/*.o
 # Local Reference PDFs
 # Large local research material; never commit or push these.
 Cross-Model SIM Data Distillation.pdf
+
+# Temporary harness probe state
+.nexus/tmp/
+
