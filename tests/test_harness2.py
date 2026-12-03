@@ -916,3 +916,67 @@ def test_renderers_width_discipline(tmp_path: Path) -> None:
     )
     for line in render_h2_summary(real, width=80).splitlines():
         assert visible_len(line) <= 80
+
+
+def test_call_role_isolates_proposer_and_composer_from_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict] = []
+
+    class _FakeRes:
+        output = '{"edits": []}'
+        status = "DONE"
+        tokens_in = 10
+        tokens_out = 5
+        elapsed_ms = 12
+        tool_calls = 0
+        thinking = ""
+        error = ""
+
+    def fake_execute_route(
+        trace_id: str,
+        route_key: str,
+        route_cfg: dict,
+        prompt: str,
+        *,
+        workdir: Path | None = None,
+        agent_mode: str = "build",
+        harness_overlay: Path | None = None,
+        use_harness_context: bool = False,
+    ) -> _FakeRes:
+        captured.append(
+            {
+                "route": route_key,
+                "tools": route_cfg.get("tools"),
+                "prompt": prompt,
+                "workdir": workdir,
+                "workdir_exists_during_call": bool(workdir and workdir.is_dir()),
+                "agent_mode": agent_mode,
+                "use_harness_context": use_harness_context,
+            }
+        )
+        return _FakeRes()
+
+    import nexus.backends as _backends
+    import nexus.harness2 as _harness2
+    import nexus.router as _router
+
+    monkeypatch.setattr(_backends, "execute_route", fake_execute_route)
+    monkeypatch.setattr(
+        _router,
+        "load_routes",
+        lambda: {"routes": {"triage": {"backend": "opencode", "model": "m", "tools": True}}},
+    )
+
+    for role in ("proposer", "composer"):
+        out = _harness2._call_role(None, role, "triage", '{"ask": 1}', None)
+        assert out["status"] == "DONE"
+
+    assert len(captured) == 2
+    for call in captured:
+        assert call["tools"] is False
+        assert call["agent_mode"] == "plan"
+        assert call["use_harness_context"] is False
+        assert call["workdir"] is not None
+        assert call["workdir_exists_during_call"] is True
+        assert not call["workdir"].exists(), "temp scratch dir must be cleaned up after meta call"
+        assert "Do NOT invoke any tools" in call["prompt"]
+

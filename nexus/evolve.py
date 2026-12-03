@@ -13,6 +13,7 @@ ids and prompts before dispatch.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import os
 import re
@@ -1965,18 +1966,39 @@ def _execute_route_span(
     span_cfg = dict(cfg)
     span_cfg["intent"] = intent_label
     span_cfg["quota_tier"] = "ORCHESTRATOR"
-    result = execute_route(
-        trace_id,
-        route_key,
-        span_cfg,
-        prompt,
-        parent_id=parent_span_id,
-        span_id=new_span_id(),
-        events_path=events_path,
-        inject_square=False,
-        emit_stderr=False,
-        allow_fallback=allow_fallback,
-    )
+    span_cfg["tools"] = False
+
+    extra_kwargs: dict = {}
+    opt_dir_ctx: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        sig = inspect.signature(execute_route)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    if "agent_mode" in params or has_var_kw:
+        extra_kwargs["agent_mode"] = "plan"
+    if "workdir" in params or has_var_kw:
+        opt_dir_ctx = tempfile.TemporaryDirectory(prefix="nexus-evolve-opt-")
+        extra_kwargs["workdir"] = Path(opt_dir_ctx.name)
+    try:
+        result = execute_route(
+            trace_id,
+            route_key,
+            span_cfg,
+            prompt,
+            parent_id=parent_span_id,
+            span_id=new_span_id(),
+            events_path=events_path,
+            inject_square=False,
+            emit_stderr=False,
+            allow_fallback=allow_fallback,
+            **extra_kwargs,
+        )
+    finally:
+        if opt_dir_ctx is not None:
+            opt_dir_ctx.cleanup()
     return result, ""
 
 

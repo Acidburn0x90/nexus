@@ -599,6 +599,10 @@ def _call_role(
     if not isinstance(cfg, dict) or not cfg:
         return _failed_run(f"unknown route '{route}'")
 
+    cfg_copy = dict(cfg)
+    effective_prompt = prompt
+    is_meta_role = str(role or "").strip().lower().startswith(("proposer", "composer"))
+
     # Worker 1A may extend execute_route with harness-overlay parameters; pass
     # them only when the live signature supports them.
     kwargs: dict = {}
@@ -606,7 +610,19 @@ def _call_role(
         params = inspect.signature(execute_route).parameters
     except (TypeError, ValueError):
         params = {}
-    if overlay_dir is not None:
+    if is_meta_role:
+        # Proposers and composers must NEVER mutate the live workspace or burn
+        # tokens in file-editing tool loops; force read-only JSON-only dispatch.
+        cfg_copy["tools"] = False
+        if "agent_mode" in params:
+            kwargs["agent_mode"] = "plan"
+        if "use_harness_context" in params:
+            kwargs["use_harness_context"] = False
+        effective_prompt = (
+            "Do NOT invoke any tools, read files, or modify files on disk. "
+            "Reply with ONLY one raw JSON object.\n\n" + prompt
+        )
+    elif overlay_dir is not None:
         if "harness_overlay" in params:
             kwargs["harness_overlay"] = Path(overlay_dir)
         if "use_harness_context" in params:
@@ -614,17 +630,26 @@ def _call_role(
     elif "use_harness_context" in params:
         kwargs["use_harness_context"] = False
 
+    opt_dir_ctx = (
+        tempfile.TemporaryDirectory(prefix="nexus-h2-opt-") if is_meta_role else None
+    )
     try:
-        res = execute_route(_new_trace_id(), route, dict(cfg), prompt, **kwargs)
-    except TypeError:
-        if not kwargs:
-            return _failed_run("execute_route rejected the invocation signature")
+        if opt_dir_ctx is not None and "workdir" in params:
+            kwargs["workdir"] = Path(opt_dir_ctx.name)
         try:
-            res = execute_route(_new_trace_id(), route, dict(cfg), prompt)
+            res = execute_route(_new_trace_id(), route, cfg_copy, effective_prompt, **kwargs)
+        except TypeError:
+            if not kwargs:
+                return _failed_run("execute_route rejected the invocation signature")
+            try:
+                res = execute_route(_new_trace_id(), route, cfg_copy, effective_prompt)
+            except Exception as exc:
+                return _failed_run(f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             return _failed_run(f"{type(exc).__name__}: {exc}")
-    except Exception as exc:
-        return _failed_run(f"{type(exc).__name__}: {exc}")
+    finally:
+        if opt_dir_ctx is not None:
+            opt_dir_ctx.cleanup()
     status = str(getattr(res, "status", "") or "").strip().upper()
     return {
         "output": str(getattr(res, "output", "") or ""),
@@ -1356,8 +1381,13 @@ def run_h2_task(
             experience_path = str(recorded)
 
     # -- Step 7: rich JSON-serializable summary ------------------------------
+    run_ok = (
+        receipt["status"] == "PASS"
+        if verify is not None
+        else bool(accepted or reference.status == "DONE")
+    )
     return {
-        "ok": bool(accepted or (verify is not None and receipt["status"] == "PASS")),
+        "ok": run_ok,
         "task": task_text,
         "domain": str(domain),
         "mode": mode_key,

@@ -2,6 +2,8 @@
 
 Multi-model CLI harness entrypoint, specialist model router, and real-time delegation tree visualizer for OpenCode, local OpenAI-compatible HTTP servers, local Ollama, and an optional external CLI backend.
 
+Packaged as `nexus-harness 2.0.0` in `pyproject.toml` (`pip install -e ".[tui,dev]"`). `pytest` reads `pythonpath = ["."]` and `testpaths = ["tests"]`, so `python3 -m pytest` works from any working directory.
+
 ## Features
 - **Unified Entity Mode (`nexus/entity.py`, default in TUI & REPL):** Present one continuous assistant identity to the user while internally routing each turn to the best specialist model, injecting `system_persona`, reusing per-route `backend_session_id`s, and handing off structured conversation summaries (`build_handoff_context` for CLI backends, bounded `history_messages` for HTTP backends) across route switches. Pass `--sticky`, `/mode sticky`, or `/pin <route>` (`/switch <route>`) to lock a single model.
 - **Pluggable Configuration Profiles (`config/profiles/` & `~/.config/nexus/profiles/`):** Hot-swap behavior and routing presets without losing conversation memory (`default`, `free-only`, `local-only`, `ensemble`, plus custom profiles via `nexus profile init`). In `ensemble` mode (or `nexus council --unified`), internal specialist seats run in parallel and synthesize into one cohesive response.
@@ -16,6 +18,9 @@ Multi-model CLI harness entrypoint, specialist model router, and real-time deleg
 - **Live Delegation Tree Visualizer (`nexus` & `nexus watch`):** Renders parent → router → child harness/model nodes in real time with token counts, elapsed latency, and quota badges (`[FREE]`, `[GO]`, `[LOCAL]`, and red `[PREMIUM]`). Both single turns and councils emit proper parent/child span trees across CLI and TUI.
 - **Live Stderr Thinking & Status Lines:** Front-desk decision (`◆`), spawn target (`▸`), numbered per-tool steps, live TTY spinner char-count/preview, live wrapped `┆` thinking lines on `stderr` at default verbosity (`>= 1`), and a one-line outcome receipt (`thought Nc` included) — while `stdout` stays pure answer text.
 - **Three Verbosity Levels (`-q` / `-v`, `/quiet` + `/verbose` in REPL/TUI):** `0` (`quiet`) = answer and errors only (`stderr` silent, TUI thinking collapsed), `1` (`default`) = status lines, delegation tree, and visible thinking traces, `2` (`verbose`) = adds decision rationale, intent, prompt preview, trace id, and cached token breakdown. Subparser `-q`/`-v`/`--no-color` work cleanly after subcommands, and `--no-color` strips every ANSI code.
+- **Complete Agent Harness (`config/harness/`):** The canonical 8-component tree — `system_prompt.md`, `guardrails.md`, `tool_guidance.md`, `memory.md`, `hooks.json`, `skills/*/SKILL.md`, `scripts/`, and `subagents/*.json` — merges builtin, user (`~/.config/nexus/harness/`), and project `<workspace>/.nexus/` layers. Workspace `NEXUS.md` or `AGENTS.md` is auto-discovered as context, project memory appends instead of overriding, and the probe overlay can never inject hooks.
+- **Built-in 9-Tool ReAct Loop (`nexus/tools.py`):** `read_file`, `list_dir`, `glob_files`, `grep_search`, `write_file`, `edit_file`, `run_command`, `load_skill`, and `send_file` execute inside the workspace with path, secret, size, and timeout guards. Agent modes are `build` (read/write) and `plan` (read-only: writes, mutating commands, and installs are blocked) via `--agent-mode plan`, `--plan`, `/plan`, `/build`, or `Ctrl+Y`; HTTP backends that reject tool schemas auto-downgrade to a tool-free turn instead of failing.
+- **Harness² Recursive Improvement (`nexus/harness2.py`, [arXiv:2610.14224](https://arxiv.org/abs/2610.14224)):** Two-level self-improvement. Level 1 runs dual-track `Propose -> Probe -> Compose` over the editable harness tree and emits honest `CONTRASTIVE_PASS` Assay receipts, or deterministic `PASS` when a `--verify-cmd` exits 0. Level 2 distills each accepted win into a per-domain `EXPERIENCE.md` library and promotes lessons into project memory.
 - **Full-Screen Textual TUI (`nexus` on a TTY, or `nexus tui`):** A 0-gap charcoal console with multi-tab route-isolated sessions, `/think` and `/attach` meta strip indicators, multiline composer with `/` and `@` popups, default-visible thinking/tool groups (`ToolActivityGroup` retains up to 16k chars with O(1) spinner ticks), streaming Markdown answers with live `thinking · Nc` counters and active-tab `/copy`, 3-seat budget-checked parallel council grid, lazy inspector sidebar, and five dark themes.
 
 ## Quick Start
@@ -46,6 +51,19 @@ nexus evolve suggest
 nexus evolve --scope polyglot --objective speed --dry-run --rounds 1
 nexus evolve eval --split held-out
 nexus evolve challenge --seed-dir /path/to/pristine-checkout
+
+# Agent harness, plan/build modes, and Harness² recursion
+nexus harness status
+nexus harness init
+nexus harness skills
+nexus harness hooks
+nexus run --plan -r code "Map the fix before editing"
+nexus run --agent-mode build -r code "Apply the minimal fix"
+nexus h2 run --domain python --verify-cmd "python3 -m pytest -q" "Fix the flaky parser test"
+nexus h2 experience --domain python
+nexus h2 promote python --write
+nexus evolve --scope harness --compose --mode parallel --dry-run --rounds 1
+nexus doctor --clean-stale
 
 # Parallel 3-model Tripartite Council (Pioneer / Red-Teamer / Synthesizer) or unified synthesis
 nexus council "Compare append-only JSONL vs SQLite WAL for multi-agent telemetry"
@@ -82,6 +100,20 @@ nexus tui --no-sidebar --dry-run  # TUI without the inspector, no backend calls
 - `nexus evolve --dry-run --rounds 1` validates the full loop without any backend call.
 - `nexus evolve eval --split held-out` scores the held-out split once, and `nexus evolve challenge --seed-dir ...` compares a continued SIM lineage against a fresh cold start head-to-head on held-out tasks.
 - Security boundaries (`nexus/sim.py`, `nexus/evolve.py`, `nexus/drops.py`, `config/sim_policy.json`, `config/evals`, `tests`, `.git`, `.env`) are permanently locked outside editable scope.
+
+## Agent Harness & Harness²
+The harness is a layered, editable tree (`nexus/harness.py`) merged in precedence order: builtin `config/harness/` -> user `~/.config/nexus/harness/` -> project `<workspace>/.nexus/` -> a probe overlay. It has exactly eight components: `system_prompt.md`, `guardrails.md`, `tool_guidance.md`, `memory.md`, `hooks.json`, `skills/*/SKILL.md`, `scripts/`, and `subagents/*.json`. Project `.nexus/memory.md` appends to inherited memory, the overlay never contributes hooks, and every path is resolved against its layer root so symlinks cannot escape.
+
+Context assembly also auto-discovers a workspace `NEXUS.md` (preferred) or `AGENTS.md` as bounded project context. `nexus harness [status|init|skills|hooks]` inspects or scaffolds the tree; `nexus doctor` reports component completeness and `--clean-stale` resets poisoned shadow state, prunes oversized event logs, and removes idle locks.
+
+Execution uses a native 9-tool ReAct loop: `read_file`, `list_dir`, `glob_files`, `grep_search`, `write_file`, `edit_file`, `run_command`, `load_skill`, and `send_file`. `build` mode allows guarded writes; `plan` mode is read-only and rejects writes, mutating git commands, installs, in-place edits, and shell redirection. Select it with `--agent-mode plan`, `--plan`, or `/plan` / `Ctrl+Y` in the REPL and TUI, then return with `/build`. If an OpenAI-compatible endpoint answers `400/404/422` with a tool-unsupported error, the backend retries the turn without tool schemas instead of failing the route.
+
+Harness² applies the two-level recursion from `arXiv:2610.14224`:
+
+- **Level 1 — harness evolution (`nexus h2 run`, `nexus evolve --scope harness --compose`):** Dual-track general/domain proposers edit overlay copies, each candidate is probed, and a contrastive composer synthesizes the best successor. Without `--verify-cmd` the Assay receipt is `CONTRASTIVE_PASS` (a behavioral contrast win, not a deterministic proof); with `--verify-cmd` the receipt is `PASS` only when the command exits 0. `--mode parallel|sequential` controls the execution shape.
+- **Level 2 — experience library (`nexus h2 experience`, `nexus h2 promote`):** Accepted runs distil one lesson into `~/.local/state/nexus/experience/<domain>/EXPERIENCE.md` (`NEXUS_EXPERIENCE_DIR` overrides), and later proposals in that domain load the tail of the library. `nexus h2 promote <domain> --write` appends lessons to `<workspace>/.nexus/memory.md` and refuses protected paths.
+
+`config/policies/harness.json` declares the `harness` scope (`config/harness/`, `config/profiles/`, `config/routes.json`) while locking `config/harness/hooks.json` and the harness engine modules, so automated probes cannot grant themselves shell hooks.
 
 ## Customization & Sharing
 Nexus ships generic defaults so a fresh clone runs without private infrastructure. Personal choices stay local:
@@ -120,6 +152,7 @@ Bare `nexus` on an interactive TTY opens the full-screen Textual TUI. `nexus --r
 | `Ctrl+Tab`, `Alt+Right` | Next session tab |
 | `Ctrl+Shift+Tab`, `Alt+Left` | Previous session tab |
 | `Ctrl+B` | Toggle inspector sidebar |
+| `Ctrl+Y` | Toggle Plan (read-only) / Build agent mode |
 | `Ctrl+O` | Expand / collapse all thinking and tool groups |
 | `Ctrl+T` | Theme picker |
 | `Esc` | Cancel the active run, or dismiss a popup |
