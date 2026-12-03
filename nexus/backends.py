@@ -1095,10 +1095,22 @@ def execute_route(
     use_harness_context: bool = False,
     max_tool_rounds: int = 12,
     _fallback_depth: int = 0,
+    _h2_depth: int = 0,
 ) -> ExecutionResult:
     """Execute a single delegated span against its configured harness backend."""
     from nexus.entity import PLAN_MODE_DIRECTIVE, compose_entity_prompt
-    from nexus.harness import compose_harness_context, load_harness_tree, run_hooks
+    from nexus.harness import (
+        compose_harness_context,
+        load_harness_tree,
+        load_project_harness_config,
+        run_hooks,
+    )
+    from nexus.harness2 import (
+        _run_verify_cmd,
+        auto_heal_turn,
+        load_domain_experience,
+        reflect_and_record_experience,
+    )
     from nexus.tools import execute_tool_call, get_tool_schemas, normalize_agent_mode
 
     span_id = span_id or new_span_id()
@@ -1117,6 +1129,7 @@ def execute_route(
     has_project_harness = (
         (workdir / ".nexus").is_dir() and route_cfg.get("tools") is not False
     )
+    proj_cfg = load_project_harness_config(workdir) if (has_project_harness or use_harness_context) else {}
 
     active_tree = None
     needs_harness = bool(
@@ -1140,11 +1153,15 @@ def execute_route(
         use_harness_context or harness_overlay is not None or has_project_harness
     ):
         try:
+            exp_text = ""
+            if proj_cfg.get("domain"):
+                exp_text = load_domain_experience(str(proj_cfg["domain"]))
             harness_context = compose_harness_context(
                 active_tree,
                 agent_mode=agent_mode,
                 workspace=workdir,
                 include_workspace_context=bool(use_harness_context or has_project_harness),
+                experience_text=exp_text,
             )
         except Exception:
             harness_context = ""
@@ -1309,9 +1326,71 @@ def execute_route(
     tool_count = 0
 
     def _finish(result: ExecutionResult) -> ExecutionResult:
-        """Stop the spinner, run Stop hooks best-effort, then print one receipt."""
+        """Stop the spinner, run automatic Harness² verify/heal & Stop hooks, then print receipt."""
         stop_spinner_once()
         think_printer.flush()
+
+        # Unified automatic Harness² loop: verify configured project gate on build turns,
+        # record PASS lessons into EXPERIENCE.md, and self-heal once via Propose->Compose
+        # when verification or execution fails.
+        verify_cmd = list(proj_cfg.get("verify_cmd") or []) if proj_cfg else []
+        if (
+            _h2_depth == 0
+            and not dry_run
+            and agent_mode == "build"
+            and has_project_harness
+            and proj_cfg.get("auto_h2", False)
+            and bool(verify_cmd)
+            and quota_tier != "ORCHESTRATOR"
+            and result.status in ("DONE", "FAIL")
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            domain = str(proj_cfg.get("domain") or "general")
+            try:
+                v_ok, v_detail = _run_verify_cmd(verify_cmd, workdir, timeout_s=90)
+                step_msg = f"harness² · verify ({'PASS' if v_ok else 'FAIL'}): {' '.join(verify_cmd)}"
+                if on_stream is not None:
+                    on_stream("tool", step_msg)
+                if emit_stderr and _status_enabled(verbosity):
+                    print(status_line("step", step_msg, color=enabled), file=sys.stderr)
+                if result.status == "DONE" and v_ok:
+                    if tool_count > 0:
+                        reflect_and_record_experience(
+                            domain,
+                            task=prompt,
+                            summary="Verified project turn passed deterministic gate",
+                            edits=[{"path": "memory.md"}],
+                            evidence=[f"verify_cmd PASS: {' '.join(verify_cmd)}"],
+                            status="PASS",
+                        )
+                else:
+                    healed = auto_heal_turn(
+                        prompt,
+                        workspace=workdir,
+                        failed_output=result.output,
+                        failed_error=result.error,
+                        tool_calls=tool_count,
+                        verify_cmd=verify_cmd,
+                        verify_ok=v_ok,
+                        verify_detail=v_detail,
+                        domain=domain,
+                        task_route=route_key,
+                        route_cfg=route_cfg,
+                        proposer_route=str(proj_cfg.get("proposer_route") or "free-reason"),
+                        composer_route=str(proj_cfg.get("composer_route") or "reason"),
+                        on_stream=on_stream,
+                        trace_id=trace_id,
+                        parent_id=span_id,
+                        events_path=events_path,
+                        emit_stderr=emit_stderr,
+                        cancel_event=cancel_event,
+                    )
+                    healed_res = healed.get("result")
+                    if healed.get("recovered") and isinstance(healed_res, ExecutionResult):
+                        result = healed_res
+            except Exception:
+                pass
+
         if active_tree is not None and getattr(active_tree, "hooks", None):
             stop_hooks = active_tree.hooks.get("Stop") or []
             if stop_hooks:

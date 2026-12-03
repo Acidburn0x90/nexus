@@ -21,6 +21,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -638,8 +639,60 @@ _SCAFFOLD_MEMORY = (
 )
 
 
+def _slug_domain(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
+    return cleaned or "general"
+
+
+def load_project_harness_config(workspace: Optional[Path]) -> dict:
+    """Load optional ``<workspace>/.nexus/config.json`` with safe defaults."""
+    default_domain = _slug_domain(Path(workspace).name) if workspace is not None else "general"
+    cfg: dict = {
+        "domain": default_domain,
+        "verify_cmd": [],
+        "auto_h2": False,
+        "proposer_route": "free-reason",
+        "composer_route": "reason",
+        "configured": False,
+    }
+    if workspace is None:
+        return cfg
+    ws = Path(workspace).expanduser()
+    nexus_dir = ws / ".nexus"
+    if not nexus_dir.is_dir() or nexus_dir.is_symlink():
+        return cfg
+    cfg["auto_h2"] = True
+    cfg_path = _layer_file(nexus_dir, "config.json")
+    if cfg_path is None:
+        return cfg
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    cfg["configured"] = True
+    if raw.get("domain"):
+        cfg["domain"] = _slug_domain(str(raw["domain"]))
+    raw_verify = raw.get("verify_cmd")
+    if isinstance(raw_verify, list):
+        cfg["verify_cmd"] = [str(part).strip() for part in raw_verify if str(part).strip()]
+    elif isinstance(raw_verify, str) and raw_verify.strip():
+        try:
+            cfg["verify_cmd"] = shlex.split(raw_verify.strip())
+        except ValueError:
+            cfg["verify_cmd"] = []
+    if "auto_h2" in raw:
+        cfg["auto_h2"] = bool(raw["auto_h2"])
+    if raw.get("proposer_route"):
+        cfg["proposer_route"] = str(raw["proposer_route"]).strip()
+    if raw.get("composer_route"):
+        cfg["composer_route"] = str(raw["composer_route"]).strip()
+    return cfg
+
+
 def scaffold_project_harness(workspace: Path, *, overwrite: bool = False) -> Path:
-    """Create ``<workspace>/.nexus`` with memory, hooks, skills and scripts."""
+    """Create ``<workspace>/.nexus`` with memory, config, hooks, skills and scripts."""
     target = Path(workspace) / ".nexus"
     if target.is_symlink():
         raise ValueError(f"Refusing symlinked harness directory: {target}")
@@ -655,6 +708,17 @@ def scaffold_project_harness(workspace: Path, *, overwrite: bool = False) -> Pat
     if overwrite or not hooks.exists():
         payload = {"version": "1.0", "hooks": _scaffold_hook_map()}
         _atomic_write_text(hooks, json.dumps(payload, indent=2) + "\n")
+
+    config = target / "config.json"
+    if overwrite or not config.exists():
+        cfg_payload = {
+            "domain": _slug_domain(Path(workspace).name),
+            "verify_cmd": [],
+            "auto_h2": True,
+            "proposer_route": "free-reason",
+            "composer_route": "reason",
+        }
+        _atomic_write_text(config, json.dumps(cfg_payload, indent=2) + "\n")
 
     return target
 
@@ -685,6 +749,7 @@ def harness_status_dict(
         except ValueError:
             workspace_context = False
 
+    project_cfg = load_project_harness_config(workspace)
     return {
         "agent_mode": "plan" if agent_mode.strip().lower() == "plan" else "build",
         "components": components,
@@ -705,6 +770,7 @@ def harness_status_dict(
         "sources": list(tree.sources),
         "workspace": str(workspace) if workspace is not None else None,
         "workspace_context": workspace_context,
+        "config": project_cfg,
     }
 
 
@@ -748,6 +814,16 @@ def render_harness_status(
     if workspace is not None:
         suffix = " (context loaded)" if status["workspace_context"] else ""
         lines.append(_one_line(f"Workspace: {workspace}{suffix}", inner))
+        pcfg = status.get("config") or {}
+        if pcfg.get("configured") or pcfg.get("verify_cmd"):
+            v_str = " ".join(pcfg.get("verify_cmd") or []) or "(none)"
+            auto_label = "on" if pcfg.get("auto_h2") else "off"
+            lines.append(
+                _one_line(
+                    f"Auto-H2: {auto_label} · domain={pcfg.get('domain', 'general')} · verify={v_str}",
+                    inner,
+                )
+            )
     if status["missing"]:
         lines.append(_one_line("Missing: " + ", ".join(status["missing"]), inner))
 
@@ -763,6 +839,7 @@ __all__ = [
     "USER_SKILLS_DIR",
     "HarnessTree",
     "HookOutcome",
+    "load_project_harness_config",
     "SkillSpec",
     "compose_harness_context",
     "discover_workspace_context",

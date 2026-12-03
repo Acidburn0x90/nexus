@@ -1420,6 +1420,224 @@ def run_h2_task(
     }
 
 
+def auto_heal_turn(
+    task: str,
+    *,
+    workspace: Path,
+    failed_output: str,
+    failed_error: str = "",
+    tool_calls: int = 0,
+    verify_cmd: Optional[list[str]] = None,
+    verify_ok: Optional[bool] = None,
+    verify_detail: str = "",
+    domain: str = "general",
+    task_route: str = "code",
+    route_cfg: Optional[dict] = None,
+    proposer_route: str = "free-reason",
+    composer_route: str = "reason",
+    on_stream: Optional[Callable[[str, str], None]] = None,
+    runner_fn: Optional[Callable] = None,
+    base_harness_dir: Optional[Path] = None,
+    experience_dir: Optional[Path] = None,
+    trace_id: Optional[str] = None,
+    parent_id: Optional[str] = None,
+    events_path: Optional[Path] = None,
+    emit_stderr: bool = False,
+    cancel_event: Optional[object] = None,
+) -> dict:
+    """Run one lightweight in-loop Harness^2 Propose->Compose->Retry recovery.
+
+    Called automatically inside ``execute_route`` when a build-mode turn fails
+    its project ``verify_cmd`` or exits with an error. Streams progress via
+    ``on_stream("tool", ...)`` and records proven recoveries to ``EXPERIENCE.md``.
+    """
+    ws = Path(workspace).expanduser()
+    base_dir = Path(base_harness_dir) if base_harness_dir is not None else BUILTIN_HARNESS_DIR
+    base_files = read_overlay_files(base_dir)
+    exp_md = load_domain_experience(domain, experience_dir=experience_dir)
+
+    def _emit_step(msg: str) -> None:
+        if on_stream is not None:
+            try:
+                on_stream("tool", f"harness² · {msg}")
+            except Exception:
+                pass
+
+    reference = ProbeResult(
+        label="reference",
+        track="general",
+        output=str(failed_output or ""),
+        status="FAIL" if (failed_error or verify_ok is False) else "DONE",
+        tool_calls=max(0, int(tool_calls)),
+        verify_ok=verify_ok,
+        verify_detail=str(verify_detail or ""),
+        error=str(failed_error or ""),
+    )
+
+    _emit_step("proposing general + domain overlay fixes…")
+    proposals: list[tuple[str, list[dict], str]] = []
+    prompts = [
+        (
+            track,
+            build_h2_proposer_prompt(
+                task, base_files, reference, track=track, domain=domain, experience_md=exp_md
+            ),
+        )
+        for track in ("general", "domain")
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            (track, pool.submit(_call_role, runner_fn, "proposer", proposer_route, p, None))
+            for track, p in prompts
+        ]
+        for track, fut in futs:
+            run = fut.result()
+            if run.get("status") != "DONE" or not str(run.get("output") or "").strip():
+                continue
+            try:
+                parsed = _parse_json_object(run["output"])
+            except ValueError:
+                continue
+            edits, errs = _normalize_edits(parsed.get("edits"))
+            if edits and not errs:
+                proposals.append((track, edits, str(parsed.get("diagnosis") or "").strip()))
+
+    composed_edits: list[dict] = []
+    summary = ""
+    if len(proposals) == 1:
+        composed_edits = proposals[0][1]
+        summary = proposals[0][2] or f"{proposals[0][0]} track overlay fix"
+    elif len(proposals) >= 2:
+        _emit_step("composing general + domain overlay edits…")
+        seen_paths: set[str] = set()
+        for _track, edits, diag in proposals:
+            for edit in edits:
+                if edit["path"] not in seen_paths:
+                    composed_edits.append(edit)
+                    seen_paths.add(edit["path"])
+            if diag:
+                summary = f"{summary}; {diag}".strip("; ")
+        # Optionally refine merged edits through composer_route when runner_fn is injected.
+        if runner_fn is not None:
+            fake_probes = [
+                ProbeResult(label=f"probe-{t}-1", track=t, edits=e, output=d or "proposed")
+                for t, e, d in proposals
+            ]
+            c_prompt = build_contrastive_composer_prompt(
+                task, base_files, reference, fake_probes, domain=domain
+            )
+            c_run = _call_role(runner_fn, "composer", composer_route, c_prompt, None)
+            if c_run.get("status") == "DONE" and c_run.get("output"):
+                try:
+                    c_obj = _parse_json_object(c_run["output"])
+                    c_edits, c_errs = _normalize_edits(c_obj.get("composed_edits"))
+                    if c_edits and not c_errs:
+                        composed_edits = c_edits
+                    if c_obj.get("summary"):
+                        summary = str(c_obj["summary"]).strip()
+                except ValueError:
+                    pass
+
+    failure_context = (verify_detail or failed_error or failed_output)[:1800].strip()
+    repair_prompt = (
+        f"{task}\n\n"
+        "[Harness² Auto-Repair] The previous attempt failed verification. "
+        "Fix the exact failure below and verify before finishing:\n"
+        f"{failure_context}"
+    )
+
+    overlay, apply_errors = apply_overlay_edits(base_dir, composed_edits)
+    try:
+        if apply_errors:
+            overlay_arg: Optional[Path] = None
+        else:
+            overlay_arg = overlay
+        _emit_step(
+            f"retrying with composed overlay ({len(composed_edits)} edit(s))…"
+            if overlay_arg is not None and composed_edits
+            else "retrying with failure diagnosis…"
+        )
+        retry_res = None
+        if runner_fn is not None:
+            retry_run = _call_role(
+                runner_fn, "task", task_route, repair_prompt, overlay_arg, workspace=ws
+            )
+            retry_status = retry_run.get("status", "FAIL")
+            retry_output = str(retry_run.get("output") or "")
+        else:
+            from nexus.backends import execute_route
+            from nexus.router import load_routes
+
+            cfg = dict(route_cfg) if isinstance(route_cfg, dict) else {}
+            if not cfg:
+                cfg = dict((load_routes().get("routes") or {}).get(task_route) or {})
+            exec_kwargs: dict = {
+                "workdir": ws,
+                "agent_mode": "build",
+                "harness_overlay": overlay_arg,
+                "use_harness_context": True,
+                "on_stream": on_stream,
+                "emit_stderr": emit_stderr,
+                "cancel_event": cancel_event,
+                "_h2_depth": 1,
+            }
+            if parent_id:
+                exec_kwargs["parent_id"] = parent_id
+            if events_path is not None:
+                exec_kwargs["events_path"] = events_path
+            retry_res = execute_route(
+                trace_id or _new_trace_id(),
+                task_route,
+                cfg,
+                repair_prompt,
+                **exec_kwargs,
+            )
+            retry_status = str(getattr(retry_res, "status", "FAIL"))
+            retry_output = str(getattr(retry_res, "output", "") or "")
+
+        final_v_ok: Optional[bool] = None
+        final_v_detail = ""
+        if verify_cmd:
+            final_v_ok, final_v_detail = _run_verify_cmd(list(verify_cmd), ws, timeout_s=90)
+            _emit_step(
+                f"verify after repair ({'PASS' if final_v_ok else 'FAIL'}): {' '.join(verify_cmd)}"
+            )
+
+        recovered = retry_status == "DONE" and (final_v_ok is not False)
+        exp_path: Optional[str] = None
+        if recovered:
+            rec_status = "PASS" if verify_cmd else "CONTRASTIVE_PASS"
+            saved = reflect_and_record_experience(
+                domain,
+                task=task,
+                summary=summary or "Harness² auto-heal resolved verification failure",
+                edits=composed_edits or [{"path": "memory.md"}],
+                evidence=[
+                    f"verify_ok={final_v_ok}" if verify_cmd else "retry succeeded",
+                    (final_v_detail or summary or "recovered")[:160],
+                ],
+                status=rec_status,
+                experience_dir=experience_dir,
+            )
+            if saved is not None:
+                exp_path = str(saved)
+                _emit_step(f"saved lesson -> {saved.name} ({domain})")
+
+        return {
+            "recovered": recovered,
+            "status": retry_status,
+            "output": retry_output,
+            "result": retry_res,
+            "verify_ok": final_v_ok,
+            "verify_detail": final_v_detail,
+            "edits": composed_edits,
+            "summary": summary,
+            "experience_path": exp_path,
+        }
+    finally:
+        shutil.rmtree(overlay, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Level 2: continual improvement library (EXPERIENCE.md)
 # ---------------------------------------------------------------------------

@@ -455,3 +455,103 @@ def test_tools_locks_nexus_security_kernel_and_cli_shim_works(
     assert payload["schema"] == "nexus-cli/v1"
     assert payload["ok"] is True
 
+
+def test_unified_auto_h2_injects_experience_and_self_heals_on_verify_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nexus import harness2
+
+    exp_dir = tmp_path / "exp"
+    monkeypatch.setenv("NEXUS_EXPERIENCE_DIR", str(exp_dir))
+    harness2.reflect_and_record_experience(
+        "demo-proj",
+        task="prior task",
+        summary="PRIOR LESSON SENTINEL 999",
+        edits=[{"path": "memory.md"}],
+        evidence=["passed before"],
+        status="PASS",
+        experience_dir=exp_dir,
+    )
+
+    dot_nexus = tmp_path / ".nexus"
+    dot_nexus.mkdir()
+    marker = tmp_path / "fixed.flag"
+    verify_py = (
+        f"import pathlib, sys; sys.exit(0 if pathlib.Path({str(marker)!r}).exists() else 1)"
+    )
+    (dot_nexus / "config.json").write_text(
+        json.dumps(
+            {
+                "domain": "demo-proj",
+                "verify_cmd": [sys.executable, "-c", verify_py],
+                "auto_h2": True,
+                "proposer_route": "code",
+                "composer_route": "code",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    call_no = {"n": 0}
+    seen_prompts: list[str] = []
+    streamed_tools: list[str] = []
+
+    def _fake_subprocess(argv, timeout_s, on_stdout_line=None, **kwargs):
+        call_no["n"] += 1
+        prompt_text = argv[-1]
+        seen_prompts.append(prompt_text)
+        # Calls 2 & 3 are parallel general/domain proposers (agent_mode=plan, JSON-only)
+        if "Do NOT invoke any tools" in prompt_text:
+            body = json.dumps(
+                {
+                    "track": "general",
+                    "diagnosis": "Create fixed.flag before exiting",
+                    "edits": [
+                        {
+                            "path": "guardrails.md",
+                            "mode": "write",
+                            "content": "# Repaired Guardrail\nAlways create fixed.flag.\n",
+                        }
+                    ],
+                }
+            )
+        elif "[Harness² Auto-Repair]" in prompt_text:
+            marker.write_text("fixed\n", encoding="utf-8")
+            body = "Repaired and verified."
+        else:
+            body = "Initial attempt (missing flag)."
+        raw_line = json.dumps({"type": "text", "part": {"type": "text", "text": body}})
+        if on_stdout_line is not None:
+            on_stdout_line(raw_line)
+        return 0, raw_line + "\n", "", False
+
+    monkeypatch.setattr(backends, "_run_subprocess_bounded", _fake_subprocess)
+    monkeypatch.setattr(backends.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    res = backends.execute_route(
+        "tr_auto_h2",
+        "code",
+        {
+            "backend": "opencode",
+            "model": "opencode/mock-free",
+            "quota_tier": "FREE",
+            "timeout_s": 5,
+        },
+        "Make the build pass",
+        events_path=tmp_path / "events.jsonl",
+        inject_square=False,
+        emit_stderr=False,
+        workdir=tmp_path,
+        on_stream=lambda kind, text: streamed_tools.append(text) if kind == "tool" else None,
+    )
+
+    assert res.status == "DONE"
+    assert res.output == "Repaired and verified."
+    assert marker.is_file()
+    assert "PRIOR LESSON SENTINEL 999" in seen_prompts[0]
+    assert any("verify (FAIL)" in s for s in streamed_tools)
+    assert any("verify after repair (PASS)" in s for s in streamed_tools)
+    saved_exp = (exp_dir / "demo-proj" / "EXPERIENCE.md").read_text(encoding="utf-8")
+    assert "Create fixed.flag before exiting" in saved_exp
+
+
