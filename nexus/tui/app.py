@@ -58,6 +58,11 @@ from nexus.events import (
     new_trace_id,
     read_events,
 )
+from nexus.harness import (
+    load_harness_tree,
+    load_skill_body,
+    render_harness_status,
+)
 from nexus.router import (
     OrchestratorDecision,
     budget_allows,
@@ -74,6 +79,7 @@ from nexus.sessions import (
     load_sessions,
     load_tui_config,
     new_session,
+    normalize_agent_mode,
     save_sessions,
     save_tui_config,
 )
@@ -155,6 +161,12 @@ SLASH_COMMANDS: list[tuple[str, str, str]] = [
     ("/fast", "", "Use fast keyword routing instead of the LLM"),
     ("/llm", "", "Use the free LLM front-desk decision model"),
     ("/think", "[off|low|medium|high|default]", "Set thinking effort override"),
+    ("/plan", "", "Switch to plan mode (read-only, no writes)"),
+    ("/build", "", "Switch to build mode (read-write)"),
+    ("/harness", "", "Show harness components, skills, hooks and subagents"),
+    ("/skills", "", "List available skills"),
+    ("/skill", "<name>", "Load and display one skill body"),
+    ("/h2", "<task>", "Run a Harness² recursive improvement pass"),
     ("/attach", "<path|clear>", "Attach a file or image to the next prompt"),
     ("/copy", "", "Copy the last assistant response"),
     ("/save", "[filename]", "Save last code block to drops folder"),
@@ -216,6 +228,12 @@ class NexusCommandProvider(Provider):
                 f"/mode · current: {'entity' if app.entity_mode else 'sticky'}",
                 app.action_toggle_entity_mode,
             ),
+            (
+                "Toggle Plan / Build mode",
+                f"Ctrl+Y · current: {app.agent_mode}",
+                app.action_toggle_agent_mode,
+            ),
+            ("Show Harness Status", "/harness · components, skills, hooks, subagents", app.action_show_harness),
             ("Show performance telemetry", "/stats · latency, success rate, and zero-cost ratio", app.action_show_stats),
             ("Validate route pins", "/validate · audit pinned models against `opencode models`", app.action_validate_routes),
             ("Run 3-seat Tripartite Council", "/council <prompt> · Pioneer, Red-Teamer, Synthesizer", app.prefill_council),
@@ -267,6 +285,7 @@ class NexusApp(App[None]):
         Binding("ctrl+l", "pick_session", "Sessions", priority=True),
         Binding("ctrl+t", "pick_theme", "Theme", priority=True),
         Binding("ctrl+g", "toggle_ui_mode", "UI Mode", show=False),
+        Binding("ctrl+y", "toggle_agent_mode", "Plan/Build", show=False, priority=True),
         Binding("ctrl+o", "toggle_tools", "Tools", priority=True),
         Binding("ctrl+tab", "next_tab", "Next tab", show=False, priority=True),
         Binding("alt+right", "next_tab", "Next tab", show=False, priority=True),
@@ -296,6 +315,7 @@ class NexusApp(App[None]):
         profile: Optional[str] = None,
         entity_mode: Optional[bool] = None,
         ui_mode: Optional[str] = None,
+        agent_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.events_path = Path(events_path)
@@ -306,11 +326,19 @@ class NexusApp(App[None]):
         self.routes_path = Path(routes_path) if routes_path is not None else None
         self.history_path = Path(history_path) if history_path is not None else DEFAULT_HISTORY_PATH
         self.dry_run = bool(dry_run)
+        # Harness² and the harness inspector work from the launch directory.
+        self._workdir = Path.cwd()
+        self._dry_run = self.dry_run
 
         for theme in NEXUS_THEMES.values():
             self.register_theme(theme)
 
         self.config = load_tui_config(self.config_path)
+        # A `--agent-mode` style launch override wins for this run only; config
+        # persistence still follows the last manual toggle.
+        self._default_agent_mode = normalize_agent_mode(
+            agent_mode if agent_mode is not None else self.config.get("agent_mode")
+        )
         self._base_routes_data = load_routes(self.routes_path)
         self._profile_cache: dict[str, EntityProfile] = {}
 
@@ -342,6 +370,10 @@ class NexusApp(App[None]):
             self.sessions[0].entity_mode = self.entity_mode
         elif self.sessions and not getattr(self.sessions[0], "profile", ""):
             self.sessions[0].profile = self._profile_obj.name
+        if agent_mode is not None:
+            # A launch override applies to this run without rewriting tui.json.
+            for session in self.sessions:
+                session.agent_mode = self._default_agent_mode
         self.active_id = self.sessions[0].id
         self.history: list[str] = self._read_history()
         self._route_sessions: dict[tuple[str, str], str] = {}
@@ -506,6 +538,16 @@ class NexusApp(App[None]):
         cfg = (self.routes_data.get("routes") or {}).get(route) or {}
         return str(cfg.get("quota_tier", "FREE"))
 
+    @staticmethod
+    def _session_agent_mode(session: Optional[TuiSession]) -> str:
+        """Resolve a session's agent mode, defaulting to build."""
+        return normalize_agent_mode(getattr(session, "agent_mode", "build"))
+
+    @property
+    def agent_mode(self) -> str:
+        """The active session's agent mode (`plan` or `build`)."""
+        return self._session_agent_mode(self.active_session)
+
     def _sync_state(self) -> None:
         """Push app state into the tab bar and composer meta strip."""
         session = self.active_session
@@ -551,6 +593,10 @@ class NexusApp(App[None]):
                 pinned_route=pinned,
                 last_route=last_route,
             )
+        except NoMatches:
+            pass
+        try:
+            self.query_one(ComposerBox).set_agent_mode(self._session_agent_mode(session))
         except NoMatches:
             pass
         self._update_hints()
@@ -889,6 +935,7 @@ class NexusApp(App[None]):
         session = new_session()
         session.profile = self._profile_obj.name
         session.entity_mode = self.entity_mode
+        session.agent_mode = self._default_agent_mode
         self.sessions.append(session)
         self.active_id = session.id
         self._save_sessions()
@@ -1069,6 +1116,119 @@ class NexusApp(App[None]):
 
     def action_toggle_entity_mode(self) -> None:
         self._set_mode("sticky" if self.entity_mode else "entity")
+
+    # -- agent mode (plan / build) & harness -------------------------------
+
+    def _set_agent_mode(self, mode: str) -> None:
+        """Set the active session's agent mode, persist it, and refresh the UI."""
+        session = self.active_session
+        target = normalize_agent_mode(mode)
+        if session is not None:
+            session.agent_mode = target
+            session.updated_at = time.time()
+        self._default_agent_mode = target
+        self.config["agent_mode"] = target
+        self._save_config()
+        self._save_sessions()
+        try:
+            self.query_one(ComposerBox).set_agent_mode(target)
+        except NoMatches:
+            pass
+        self._sync_state()
+        if target == "plan":
+            self.notify("Agent mode → plan (read-only) · Ctrl+Y to build", timeout=3)
+        else:
+            self.notify("Agent mode → build · Ctrl+Y to plan", timeout=3)
+
+    def action_toggle_agent_mode(self) -> None:
+        self._set_agent_mode("build" if self.agent_mode == "plan" else "plan")
+
+    def action_show_harness(self) -> None:
+        self._show_harness()
+
+    def _show_harness(self) -> None:
+        """Render the merged harness tree as a compact system card."""
+        try:
+            tree = load_harness_tree(self._workdir)
+        except (OSError, ValueError) as exc:
+            self._mount_note("NEXUS HARNESS", f"Could not load the harness tree: {exc}")
+            return
+        panel = render_harness_status(
+            tree,
+            workspace=self._workdir,
+            agent_mode=self.agent_mode,
+            width=self._note_width(),
+        )
+        self._mount_note("NEXUS HARNESS", panel)
+
+    def _show_skills(self) -> None:
+        try:
+            tree = load_harness_tree(self._workdir)
+        except (OSError, ValueError) as exc:
+            self._mount_note("SKILLS", f"Could not load the harness tree: {exc}")
+            return
+        if not tree.skills:
+            self._mount_note("SKILLS", "No skills are registered in this harness tree.")
+            return
+        rows = [
+            f"- {name}: {_clip(spec.description, 90) or '(no description)'}"
+            for name, spec in sorted(tree.skills.items())
+        ]
+        self._mount_note("SKILLS", "\n".join(rows))
+
+    def _show_skill(self, name: str) -> None:
+        skill = (name or "").strip()
+        if not skill:
+            self.notify("Usage: /skill <name>", severity="warning", timeout=3)
+            return
+        try:
+            tree = load_harness_tree(self._workdir)
+            body = load_skill_body(tree, skill)
+        except KeyError:
+            self._mount_note("SKILL", f"Unknown skill '{skill}' — try /skills")
+            return
+        except (OSError, ValueError) as exc:
+            self._mount_note("SKILL", f"Could not load '{skill}': {exc}")
+            return
+        self._mount_note(f"SKILL · {skill.upper()}", body)
+
+    def _show_h2(self, task: str) -> None:
+        prompt = (task or "").strip()
+        if not prompt:
+            self.notify("Usage: /h2 <task>", severity="warning", timeout=3)
+            return
+        self.notify("Harness² run started…", timeout=3)
+        self._run_h2_worker(prompt, self._workdir, self._dry_run)
+
+    @work(thread=True, exclusive=True, group="harness2")
+    def _run_h2_worker(self, task: str, workspace: Path, dry_run: bool) -> None:
+        try:
+            from nexus.harness2 import run_h2_task
+
+            result = run_h2_task(task, workspace=workspace, dry_run=dry_run)
+        except Exception as exc:  # pragma: no cover - defensive: never kill the app
+            self._ui(self._h2_failed, task, f"{type(exc).__name__}: {exc}")
+            return
+        self._ui(self._h2_finished, task, result)
+
+    def _h2_finished(self, task: str, result: dict) -> None:
+        try:
+            from nexus.harness2 import render_h2_summary
+
+            panel = render_h2_summary(result, width=self._note_width())
+        except Exception:  # pragma: no cover - renderer is defensive already
+            panel = ""
+        final_output = str(result.get("final_output") or "").strip()
+        body = panel or ""
+        if final_output:
+            body = f"{body}\n\n{final_output}" if body else final_output
+        self._mount_note("HARNESS² RUN", body or "(no output)")
+        status = str((result.get("assay_receipt") or {}).get("status") or "UNMEASURED")
+        self.notify(f"Harness² finished · {status}", timeout=4)
+
+    def _h2_failed(self, task: str, message: str) -> None:
+        self._mount_note("HARNESS² RUN", f"Run failed: {message}")
+        self.notify(_clip(f"Harness² failed: {message}", 90), severity="error", timeout=5)
 
     def action_show_stats(self) -> None:
         self._show_stats("profile")
@@ -1866,6 +2026,18 @@ class NexusApp(App[None]):
             self._set_verbosity(0)
         elif command == "/think":
             self._set_think(argument)
+        elif command == "/plan":
+            self._set_agent_mode("plan")
+        elif command == "/build":
+            self._set_agent_mode("build")
+        elif command == "/harness":
+            self._show_harness()
+        elif command == "/skills":
+            self._show_skills()
+        elif command == "/skill":
+            self._show_skill(argument)
+        elif command == "/h2":
+            self._show_h2(argument)
         elif command == "/attach":
             self._set_attach(argument)
         elif command == "/copy":
@@ -2354,6 +2526,7 @@ class NexusApp(App[None]):
             system_persona=profile.system_persona if (is_entity and profile is not None) else "",
             handoff_context=handoff_ctx,
             profile=profile_name,
+            agent_mode=self._session_agent_mode(session),
         )
         emit_event(
             trace_id,
@@ -2546,6 +2719,7 @@ class NexusApp(App[None]):
                 cancel_event=cancel_event,
                 think=self._think_override,
                 profile=profile_name,
+                agent_mode=self._session_agent_mode(self._session_by_id(session_id)),
             )
             # Flush any tail text before the seat is finalized.
             flush_stream()
@@ -2750,6 +2924,7 @@ class NexusApp(App[None]):
                 cancel_event=cancel_event,
                 think=self._think_override,
                 profile=profile.name,
+                agent_mode=self._session_agent_mode(self._session_by_id(session_id)),
             )
             with lock:
                 results[seat] = res
@@ -2829,6 +3004,7 @@ class NexusApp(App[None]):
             think=self._think_override,
             handoff_context=handoff_ctx,
             profile=profile.name,
+            agent_mode=self._session_agent_mode(self._session_by_id(session_id)),
         )
         _flush_all()
 

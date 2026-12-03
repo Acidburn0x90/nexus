@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -69,6 +71,22 @@ from nexus.events import (
     new_trace_id,
     prune_events,
     read_events,
+)
+from nexus.harness import (
+    HOOK_EVENTS,
+    harness_status_dict,
+    load_harness_tree,
+    load_skill_body,
+    render_harness_status,
+    scaffold_project_harness,
+)
+from nexus.harness2 import (
+    list_experience_domains,
+    load_domain_experience,
+    promote_experience,
+    render_experience_summary,
+    render_h2_summary,
+    run_h2_task,
 )
 from nexus.router import (
     DEFAULT_DECISION_MODEL,
@@ -296,6 +314,321 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _state_dir() -> Path:
+    """Resolve the Nexus state directory (honoring `NEXUS_STATE_DIR`)."""
+    override = os.environ.get("NEXUS_STATE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "state" / "nexus"
+
+
+def _malformed_jsonl_count(path: Path) -> int:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    bad = 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            json.loads(line)
+        except json.JSONDecodeError:
+            bad += 1
+    return bad
+
+
+def _remove_idle_locks(state_dir: Path) -> list[str]:
+    """Delete unlocked zero-byte `*.lock` placeholders, never live locks."""
+    removed: list[str] = []
+    try:
+        candidates = sorted(state_dir.glob("*.lock"))
+    except OSError:
+        return removed
+    for path in candidates:
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != 0:
+                continue
+            fd = os.open(str(path), os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:
+                pass
+            except OSError:
+                continue
+            os.close(fd)
+            fd = -1
+            path.unlink()
+            removed.append(str(path))
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return removed
+
+
+def _clean_stale_state(events_path: Path) -> dict:
+    """Reset poisoned shadow logs, prune oversized events, and remove idle locks."""
+    cleaned: dict = {
+        "shadow_reset": None,
+        "shadow_reason": "",
+        "events_pruned": None,
+        "locks_removed": [],
+    }
+    shadow_path = resolve_shadow_path()
+    if shadow_path.exists():
+        try:
+            stats = summarize_shadow_log(shadow_path)
+            malformed = _malformed_jsonl_count(shadow_path)
+            agreement = float(stats.get("agreement_rate", stats.get("agree_rate", 0.0)) or 0.0)
+            poisoned = int(stats.get("total") or 0) > 0 and agreement == 0.0
+            if poisoned or malformed:
+                reason = (
+                    f"0% agreement across {stats.get('total', 0)} decision(s)"
+                    if poisoned
+                    else f"{malformed} malformed line(s)"
+                )
+                shadow_path.write_text("", encoding="utf-8")
+                cleaned["shadow_reset"] = str(shadow_path)
+                cleaned["shadow_reason"] = reason
+        except OSError as exc:
+            cleaned["shadow_reason"] = f"unreadable: {exc}"
+    if _file_line_count(events_path) > 1000:
+        before, after = prune_events(path=events_path, keep_lines=1000)
+        cleaned["events_pruned"] = {"before": before, "after": after}
+    cleaned["locks_removed"] = _remove_idle_locks(_state_dir())
+    return cleaned
+
+
+def cmd_harness(args: argparse.Namespace) -> int:
+    """Inspect or scaffold the canonical 8-component harness tree."""
+    action = getattr(args, "harness_action", None) or "status"
+    workdir = Path(getattr(args, "dir", None) or os.getcwd()).expanduser()
+    agent_mode = getattr(args, "agent_mode", "build") or "build"
+    envelope = bool(getattr(args, "envelope", False))
+
+    if action == "init":
+        existed = (workdir / ".nexus").exists()
+        try:
+            target = scaffold_project_harness(workdir, overwrite=bool(getattr(args, "overwrite", False)))
+        except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("harness.init", ok=False, error_code="harness_error", error_message=str(exc))
+            else:
+                print(f"nexus: harness init: {exc}", file=sys.stderr)
+            return EXIT_NOT_FOUND
+        data = {"path": str(target), "created": not existed, "workspace": str(workdir)}
+        if envelope:
+            _print_envelope("harness.init", ok=True, data=data)
+        else:
+            verb = "Updated" if existed else "Initialized"
+            print(f"{verb} project harness -> {target}")
+        return EXIT_OK
+
+    try:
+        tree = load_harness_tree(workdir)
+    except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope("harness." + action, ok=False, error_code="harness_error", error_message=str(exc))
+        else:
+            print(f"nexus: harness {action}: {exc}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+
+    if action == "skills":
+        name = getattr(args, "name", None)
+        if name:
+            try:
+                body = load_skill_body(tree, name)
+            except KeyError as exc:
+                if envelope:
+                    _print_envelope(
+                        "harness.skills", ok=False, error_code="unknown_skill", error_message=str(exc)
+                    )
+                else:
+                    print(f"nexus: {exc}", file=sys.stderr)
+                return EXIT_NOT_FOUND
+            spec = tree.skills[name]
+            if envelope:
+                _print_envelope(
+                    "harness.skills",
+                    ok=True,
+                    data={"name": name, "description": spec.description, "path": str(spec.path), "body": body},
+                )
+            else:
+                print(body)
+            return EXIT_OK
+        skills = [
+            {"name": spec.name, "description": spec.description, "path": str(spec.path)}
+            for spec in tree.skills.values()
+        ]
+        if envelope:
+            _print_envelope("harness.skills", ok=True, data={"skills": skills, "count": len(skills)})
+        else:
+            if not skills:
+                print("nexus: no harness skills discovered")
+            for row in skills:
+                print(f"  {row['name']:<20} {row['description']}")
+                print(f"    {row['path']}")
+        return EXIT_OK
+
+    if action == "hooks":
+        hooks = {event: list(tree.hooks.get(event) or []) for event in HOOK_EVENTS}
+        if envelope:
+            _print_envelope("harness.hooks", ok=True, data={"hooks": hooks})
+            return EXIT_OK
+        for event in HOOK_EVENTS:
+            entries = hooks[event]
+            if not entries:
+                print(f"  {event:<18} (none)")
+            for entry in entries:
+                print(f"  {event:<18} {json.dumps(entry, ensure_ascii=False)}")
+        return EXIT_OK
+
+    status = harness_status_dict(tree, workspace=workdir, agent_mode=agent_mode)
+    if envelope:
+        _print_envelope("harness.status", ok=True, data=status)
+        return EXIT_OK
+    width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+    print(
+        render_harness_status(
+            tree,
+            workspace=workdir,
+            agent_mode=agent_mode,
+            width=width,
+        )
+    )
+    return EXIT_OK
+
+
+def cmd_h2(args: argparse.Namespace) -> int:
+    """Run Harness² recursion or inspect/promote the experience library."""
+    action = getattr(args, "h2_action", None) or "run"
+    envelope = bool(getattr(args, "envelope", False))
+    workdir = Path(getattr(args, "dir", None) or os.getcwd()).expanduser()
+
+    if action == "experience":
+        domain = str(getattr(args, "domain", "") or "").strip()
+        domains = list_experience_domains()
+        text = load_domain_experience(domain) if domain else ""
+        if envelope:
+            _print_envelope(
+                "h2.experience",
+                ok=True,
+                data={"domains": domains, "domain": domain, "experience": text},
+            )
+        else:
+            width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+            print(render_experience_summary(domains, domain_text=text, domain=domain, width=width))
+        return EXIT_OK
+
+    if action == "promote":
+        domain = str(getattr(args, "domain", "") or "").strip()
+        if not domain:
+            if envelope:
+                _print_envelope("h2.promote", ok=False, error_code="usage", error_message="promote needs a domain")
+            else:
+                print("nexus: h2 promote needs a domain", file=sys.stderr)
+            return EXIT_USAGE
+        result = promote_experience(
+            domain,
+            workspace=workdir,
+            write_project=bool(getattr(args, "write", False)),
+        )
+        if envelope:
+            _print_envelope(
+                "h2.promote",
+                ok=bool(result.get("ok")),
+                data=result if result.get("ok") else None,
+                error_code="experience_missing" if not result.get("ok") else None,
+                error_message=str(result.get("error") or "") or None,
+            )
+            return EXIT_OK if result.get("ok") else EXIT_NOT_FOUND
+        if not result.get("ok"):
+            print(f"nexus: h2 promote: {result.get('error')}", file=sys.stderr)
+            return EXIT_NOT_FOUND
+        if result.get("written"):
+            print(
+                f"[nexus] Promoted {result['domain']} ({result['entries']} lesson(s)) "
+                f"-> {result['target']}"
+            )
+        else:
+            width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+            print(
+                render_experience_summary(
+                    [],
+                    domain_text=str(result.get("excerpt") or ""),
+                    domain=str(result.get("domain") or domain),
+                    width=width,
+                )
+            )
+            print(f"[nexus] Preview only. Re-run with --write to append to {workdir / '.nexus' / 'memory.md'}")
+        return EXIT_OK
+
+    task = " ".join(getattr(args, "task", []) or []).strip()
+    if not task:
+        if envelope:
+            _print_envelope("h2.run", ok=False, error_code="usage", error_message="h2 run needs a task")
+        else:
+            print("nexus: h2 run needs a task", file=sys.stderr)
+        return EXIT_USAGE
+    verify_cmd: Optional[list[str]] = None
+    raw_verify = str(getattr(args, "verify_cmd", "") or "").strip()
+    if raw_verify:
+        try:
+            verify_cmd = shlex.split(raw_verify)
+        except ValueError as exc:
+            if envelope:
+                _print_envelope("h2.run", ok=False, error_code="usage", error_message=f"bad --verify-cmd: {exc}")
+            else:
+                print(f"nexus: h2 run: bad --verify-cmd: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    try:
+        result = run_h2_task(
+            task,
+            workspace=workdir,
+            domain=str(getattr(args, "domain", "general") or "general"),
+            budget_k=max(1, int(getattr(args, "k", 1))),
+            mode=str(getattr(args, "mode", "parallel") or "parallel"),
+            task_route=str(getattr(args, "route", None) or "code"),
+            proposer_route=str(getattr(args, "proposer_route", "free-reason") or "free-reason"),
+            composer_route=str(getattr(args, "composer_route", "reason") or "reason"),
+            verify_cmd=verify_cmd,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            max_tokens=max(1, int(getattr(args, "max_tokens", 120000))),
+            record_experience=not bool(getattr(args, "no_experience", False)),
+        )
+    except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope("h2.run", ok=False, error_code="h2_failed", error_message=str(exc))
+        else:
+            print(f"nexus: h2 run: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if envelope:
+        _print_envelope(
+            "h2.run",
+            ok=bool(result.get("ok")),
+            data=result if result.get("ok") else None,
+            error_code="h2_failed" if not result.get("ok") else None,
+            error_message="; ".join(result.get("config_errors") or []) or None,
+        )
+        return EXIT_OK if result.get("ok") else 1
+    width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+    print(render_h2_summary(result, width=width), file=sys.stderr)
+    if result.get("final_output"):
+        print(result["final_output"])
+    return EXIT_OK if result.get("ok") else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Audit harness binaries, route pins, local endpoints, and Nexus state files."""
     color = not getattr(args, "no_color", False)
@@ -394,6 +727,46 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         say(f"  · sim: {sim_path} (not initialized)")
 
+    harness_ok = True
+    harness_error = ""
+    harness_status: dict = {}
+    try:
+        harness_tree = load_harness_tree()
+        harness_status = harness_status_dict(harness_tree)
+        present = sum(1 for name in harness_status["components"].values() if name)
+        total = len(harness_status["components"])
+        say(
+            f"  {'✓' if harness_status['complete'] else '!'} harness: {present}/{total} components "
+            f"({len(harness_tree.skills)} skill(s), {len(harness_tree.subagents)} subagent(s))"
+        )
+        if not harness_status["complete"]:
+            say(f"    missing: {', '.join(harness_status['missing'])}")
+    except Exception as exc:
+        harness_ok = False
+        harness_error = str(exc)
+        say(f"  ! harness: {exc}")
+
+    clean_info: Optional[dict] = None
+    if getattr(args, "clean_stale", False):
+        clean_info = _clean_stale_state(events_path)
+        if clean_info["shadow_reset"]:
+            say(f"  ✓ shadow reset: {clean_info['shadow_reset']} ({clean_info['shadow_reason']})")
+        if clean_info["events_pruned"]:
+            pruned = clean_info["events_pruned"]
+            say(f"  ✓ events pruned: {pruned['before']} -> {pruned['after']} lines")
+        if clean_info["locks_removed"]:
+            say(f"  ✓ stale locks removed: {len(clean_info['locks_removed'])}")
+            for lock_path in clean_info["locks_removed"]:
+                say(f"    · {lock_path}")
+        if not any(
+            (
+                clean_info["shadow_reset"],
+                clean_info["events_pruned"],
+                clean_info["locks_removed"],
+            )
+        ):
+            say("  · clean-stale: nothing to clean")
+
     trust_errors: list[str] = []
     for root_dir in (PROJECT_ROOT / "config", PROJECT_ROOT / "nexus"):
         if root_dir.is_dir():
@@ -435,8 +808,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
+    doctor_ok = ok and trust_ok and harness_ok
     doctor_data = {
-        "ok": ok and trust_ok,
+        "ok": doctor_ok,
         "binaries": {k: bool(v) for k, v in binaries.items()},
         "routes_verified": validated,
         "route_errors": errors,
@@ -444,6 +818,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "errata": err_summary,
         "shadow": shadow_stats,
         "sim_valid": sim_ok,
+        "harness": harness_status,
+        "harness_ok": harness_ok,
+        "harness_error": harness_error,
+        "clean_stale": clean_info,
         "trust_root_ok": trust_ok,
         "trust_errors": trust_errors,
         "version_drift": drift,
@@ -453,18 +831,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if envelope:
         _print_envelope(
             "doctor",
-            ok=(ok and trust_ok),
-            data=doctor_data if (ok and trust_ok) else None,
-            error_code=("integrity_error" if not trust_ok else "doctor_failed") if not (ok and trust_ok) else None,
-            error_message="; ".join(errors + trust_errors) if not (ok and trust_ok) else None,
+            ok=doctor_ok,
+            data=doctor_data if doctor_ok else None,
+            error_code=("integrity_error" if not trust_ok else "doctor_failed") if not doctor_ok else None,
+            error_message="; ".join(errors + trust_errors + ([harness_error] if harness_error else []))
+            if not doctor_ok
+            else None,
         )
-        return EXIT_OK if (ok and trust_ok) else (EXIT_INTEGRITY if not trust_ok else 1)
+        return EXIT_OK if doctor_ok else (EXIT_INTEGRITY if not trust_ok else 1)
     if json_out:
         print(json.dumps(doctor_data, indent=2, ensure_ascii=False))
-        return 0 if ok else 1
+        return 0 if doctor_ok else 1
 
-    say(status_line("ok" if ok else "fail", "doctor PASS" if ok else "doctor FAIL", color=color))
-    return 0 if ok else 1
+    say(status_line("ok" if doctor_ok else "fail", "doctor PASS" if doctor_ok else "doctor FAIL", color=color))
+    return 0 if doctor_ok else 1
 
 
 def cmd_sim(args: argparse.Namespace) -> int:
@@ -842,6 +1222,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             objective=objective,
             explorer_routes=getattr(args, "explorer_routes", None),
             parallel_candidates=bool(getattr(args, "parallel", False)),
+            compose_candidates=bool(getattr(args, "compose", False)),
+            mode=str(getattr(args, "mode", "parallel") or "parallel"),
         )
     except (OSError, ValueError) as exc:
         if getattr(args, "envelope", False):
@@ -866,6 +1248,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 "rounds_run": result.get("rounds_run"),
                 "promoted_rounds": result.get("promoted_rounds") or [],
                 "applied_rounds": result.get("applied_rounds") or [],
+                "compose_candidates": bool(result.get("compose_candidates")),
+                "mode": result.get("mode"),
                 "pareto_front_sizes": [
                     len(r.get("pareto_front") or [])
                     for r in (result.get("round_summaries") or [])
@@ -1291,6 +1675,7 @@ def dispatch_with_front_desk(
     entity_history: Optional[list[dict]] = None,
     last_route: Optional[str] = None,
     route_sessions: Optional[dict[tuple[str, str], str]] = None,
+    agent_mode: str = "build",
 ) -> tuple[int, Optional[OrchestratorDecision], Optional[ExecutionResult]]:
     """Run the Front-Facing Free Decision Model (or locked-in orchestrator) and spawn the chosen orchestrator."""
     active_routes_data = (
@@ -1326,6 +1711,7 @@ def dispatch_with_front_desk(
             last_route=last_route,
             route_sessions=route_sessions,
             out_file=out_file,
+            agent_mode=agent_mode,
         )
         synth_cfg = dict((active_routes_data.get("routes") or {}).get(synth_res.route) or {}) if synth_res else {}
         synth_dec = OrchestratorDecision(
@@ -1391,6 +1777,7 @@ def dispatch_with_front_desk(
             profile=profile,
             routes_data=active_routes_data,
             handoff_context=handoff_context,
+            agent_mode=agent_mode,
         )
         return rc, decision, None
 
@@ -1481,6 +1868,7 @@ def dispatch_with_front_desk(
         system_persona=persona,
         handoff_context=resolved_handoff,
         profile=profile_name,
+        agent_mode=agent_mode,
     )
 
     total_ms = int((time.monotonic() - t0) * 1000) + decision.elapsed_ms
@@ -1563,6 +1951,7 @@ def run_single_prompt(
     routes_data: Optional[dict] = None,
     system_persona: str = "",
     handoff_context: str = "",
+    agent_mode: str = "build",
 ) -> int:
     rc, _, _ = dispatch_with_front_desk(
         prompt,
@@ -1583,6 +1972,7 @@ def run_single_prompt(
         routes_data=routes_data,
         system_persona=system_persona,
         handoff_context=handoff_context,
+        agent_mode=agent_mode,
     )
     return rc
 
@@ -1605,6 +1995,7 @@ def _run_unified_ensemble_cli(
     last_route: Optional[str] = None,
     route_sessions: Optional[dict[tuple[str, str], str]] = None,
     out_file: Optional[Path] = None,
+    agent_mode: str = "build",
 ) -> tuple[int, Optional[ExecutionResult]]:
     """Run parallel specialist seats and synthesize one cohesive answer for CLI/REPL."""
     active_routes_data = (
@@ -1702,6 +2093,7 @@ def _run_unified_ensemble_cli(
             allow_fallback=allow_fallback,
             emit_stderr=(verbosity >= VERBOSITY_VERBOSE),
             profile=profile_name,
+            agent_mode=agent_mode,
         )
         with lock:
             seat_results[seat_name] = res
@@ -1789,6 +2181,7 @@ def _run_unified_ensemble_cli(
         history_messages=resolved_history,
         handoff_context=resolved_handoff,
         profile=profile_name,
+        agent_mode=agent_mode,
     )
     total_ms = int((time.monotonic() - t0) * 1000)
     emit_event(
@@ -1837,6 +2230,7 @@ def run_council_fanout(
     profile: Optional[EntityProfile] = None,
     routes_data: Optional[dict] = None,
     handoff_context: str = "",
+    agent_mode: str = "build",
 ) -> int:
     """Run a parallel 3-model Tripartite Council (Pioneer / Red-Teamer / Synthesizer) at zero-cost."""
     if unified:
@@ -1849,6 +2243,7 @@ def run_council_fanout(
             color=color,
             verbosity=verbosity,
             handoff_context=handoff_context,
+            agent_mode=agent_mode,
         )
         return rc
 
@@ -1927,6 +2322,7 @@ def run_council_fanout(
             color=color,
             verbosity=verbosity,
             profile=profile_name,
+            agent_mode=agent_mode,
         )
         return seat_name, res
 
@@ -2037,6 +2433,12 @@ REPL_SLASH_COMMANDS = [
     "/validate",
     "/sim",
     "/think",
+    "/plan",
+    "/build",
+    "/harness",
+    "/skills",
+    "/skill ",
+    "/h2 ",
     "/save",
     "/verbose",
     "/quiet",
@@ -2165,6 +2567,9 @@ def print_repl_banner(
         ("/routes", "list specialist table", "/tree", "render live tree"),
         ("/validate", "audit model pins", "/square", "view town square"),
         ("/think <lvl>", "thinking effort", "/sim", "show SIM ledger"),
+        ("/plan", "switch to plan mode", "/build", "switch to build mode"),
+        ("/harness", "show harness status", "/skills", "list harness skills"),
+        ("/skill <name>", "print SKILL.md body", "/h2 <task>", "run Harness² recursion"),
         ("/verbose [0-2]", "set log detail level", "/save [file]", "save to drops"),
         ("/tui", "open interactive TUI", "/quit", "exit nexus console"),
     ]
@@ -2192,6 +2597,7 @@ def run_repl(
     *,
     profile_name: Optional[str] = None,
     sticky: bool = False,
+    agent_mode: str = "build",
 ) -> int:
     try:
         active_profile = load_profile(profile_name)
@@ -2231,17 +2637,18 @@ def run_repl(
         while True:
             level_tag = "" if verbosity == VERBOSITY_DEFAULT else f" · v{verbosity}"
             think_tag = f" · think:{think_override}" if think_override else ""
+            mode_tag = f" · {agent_mode}" if agent_mode == "plan" else ""
             if pinned_route:
                 sid_tag = f" · {active_session_id[:12]}" if active_session_id else ""
-                prompt_str = f"nexus [pinned: @{pinned_route} · {active_model}{sid_tag}{level_tag}{think_tag}]> "
+                prompt_str = f"nexus [pinned: @{pinned_route} · {active_model}{sid_tag}{level_tag}{think_tag}{mode_tag}]> "
             elif active_route:
                 sid_tag = f" · {active_session_id[:12]}" if active_session_id else ""
-                prompt_str = f"nexus [in-charge: @{active_route} · {active_model}{sid_tag}{level_tag}{think_tag}]> "
+                prompt_str = f"nexus [in-charge: @{active_route} · {active_model}{sid_tag}{level_tag}{think_tag}{mode_tag}]> "
             elif entity_mode:
                 via_tag = f" · via @{last_route}" if last_route else ""
-                prompt_str = f"nexus [entity: {active_profile.name}{via_tag}{level_tag}{think_tag}]> "
+                prompt_str = f"nexus [entity: {active_profile.name}{via_tag}{level_tag}{think_tag}{mode_tag}]> "
             else:
-                prompt_str = f"nexus [front-desk · {active_profile.name}{level_tag}{think_tag}]> "
+                prompt_str = f"nexus [front-desk · {active_profile.name}{level_tag}{think_tag}{mode_tag}]> "
 
             try:
                 line = input(prompt_str).strip()
@@ -2294,6 +2701,65 @@ def run_repl(
                     print(f"[nexus] Thinking effort -> {arg}")
                 else:
                     print(f"nexus: /think expects {'/'.join(THINK_LEVELS)} or default")
+                continue
+            if line in ("/plan", "/build"):
+                agent_mode = line.lstrip("/")
+                print(f"[nexus] Agent mode -> {agent_mode}")
+                continue
+            if line == "/harness" or line.startswith("/harness "):
+                workdir = Path.cwd()
+                try:
+                    tree = load_harness_tree(workdir)
+                    width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+                    print(
+                        render_harness_status(
+                            tree,
+                            workspace=workdir,
+                            agent_mode=agent_mode,
+                            width=width,
+                        )
+                    )
+                except (OSError, ValueError) as exc:
+                    print(f"nexus: harness: {exc}")
+                continue
+            if line == "/skills":
+                try:
+                    tree = load_harness_tree(Path.cwd())
+                except (OSError, ValueError) as exc:
+                    print(f"nexus: harness: {exc}")
+                    continue
+                if not tree.skills:
+                    print("nexus: no harness skills discovered")
+                for spec in tree.skills.values():
+                    print(f"  {spec.name:<20} {spec.description}")
+                continue
+            if line == "/skill" or line.startswith("/skill "):
+                name = line[len("/skill"):].strip()
+                if not name:
+                    print("nexus: usage: /skill <name>")
+                    continue
+                try:
+                    tree = load_harness_tree(Path.cwd())
+                    print(load_skill_body(tree, name))
+                except KeyError as exc:
+                    print(f"nexus: {exc}")
+                except (OSError, ValueError) as exc:
+                    print(f"nexus: harness: {exc}")
+                continue
+            if line == "/h2" or line.startswith("/h2 "):
+                task = line[len("/h2"):].strip()
+                if not task:
+                    print("nexus: usage: /h2 <task>")
+                    continue
+                try:
+                    result = run_h2_task(task, workspace=Path.cwd(), dry_run=dry_run)
+                except (OSError, ValueError) as exc:
+                    print(f"nexus: h2: {exc}")
+                    continue
+                width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
+                print(render_h2_summary(result, width=width))
+                if result.get("final_output"):
+                    print(result["final_output"])
                 continue
             if line == "/profile" or line.startswith("/profile "):
                 arg = line[len("/profile"):].strip()
@@ -2446,6 +2912,7 @@ def run_repl(
                             verbosity=verbosity,
                             profile=active_profile,
                             routes_data=routes_data,
+                            agent_mode=agent_mode,
                         )
                         if c_rc == 130:
                             print("[nexus] ^C Interrupted active task; returning to console.")
@@ -2480,6 +2947,7 @@ def run_repl(
                     entity_history=entity_history if entity_mode else None,
                     last_route=last_route,
                     route_sessions=route_sessions if entity_mode else None,
+                    agent_mode=agent_mode,
                 )
                 if rc == 130:
                     print("[nexus] ^C Interrupted active task; returning to console.")
@@ -2524,6 +2992,24 @@ def run_repl(
                 continue
     finally:
         _save_readline_history(rl_mod)
+
+
+def _add_agent_mode_flags(subparser: argparse.ArgumentParser) -> None:
+    """Add `--agent-mode`/`--plan` without overwriting a global flag value."""
+    subparser.add_argument(
+        "--agent-mode",
+        choices=["build", "plan"],
+        default=argparse.SUPPRESS,
+        help="Agent execution mode: build (default) or plan (read-only)",
+    )
+    subparser.add_argument(
+        "--plan",
+        action="store_const",
+        const="plan",
+        dest="agent_mode",
+        default=argparse.SUPPRESS,
+        help="Shortcut for --agent-mode plan",
+    )
 
 
 def _add_output_flags(subparser: argparse.ArgumentParser) -> None:
@@ -2586,6 +3072,18 @@ def _add_evolve_flags(subparser: argparse.ArgumentParser, *, suppress_existing: 
         help="Run candidate proposals concurrently via ThreadPoolExecutor",
     )
     subparser.add_argument(
+        "--compose",
+        action="store_true",
+        default=default(False),
+        help="Merge the valid candidate wins through the Harness² Contrastive Composer",
+    )
+    subparser.add_argument(
+        "--mode",
+        choices=["parallel", "sequential"],
+        default=default("parallel"),
+        help="Harness² execution shape: parallel fans candidates out, sequential refines one at a time",
+    )
+    subparser.add_argument(
         "--policy-route", dest="policy_routes", action="append", default=default(None),
         help="Restrict the policy model pool to one or more routes (repeatable)",
     )
@@ -2604,8 +3102,8 @@ def _add_evolve_flags(subparser: argparse.ArgumentParser, *, suppress_existing: 
         help="Synthesize proposals without invoking model backends",
     )
     subparser.add_argument(
-        "--scope", choices=["routes", "prompts", "full", "polyglot"], default=default(None),
-        help="Editable scope preset: routes, prompts, full, or polyglot (Rust/C/Zig/Go under native/)",
+        "--scope", choices=["routes", "prompts", "harness", "full", "polyglot"], default=default(None),
+        help="Editable scope preset: routes, prompts, harness, full, or polyglot (Rust/C/Zig/Go under native/)",
     )
     subparser.add_argument(
         "--objective",
@@ -2639,6 +3137,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", default=None, help="Configuration profile name or JSON path (default, free-only, local-only, ensemble)")
     parser.add_argument("--sticky", action="store_true", help="Use classic sticky orchestrator locking instead of unified entity routing")
     parser.add_argument("--ui", choices=("webui", "cli"), default=None, help="Initial TUI mode (webui or cli)")
+    parser.add_argument(
+        "--agent-mode",
+        choices=["build", "plan"],
+        default="build",
+        help="Agent execution mode: build (default) or plan (read-only)",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_const",
+        const="plan",
+        dest="agent_mode",
+        default=argparse.SUPPRESS,
+        help="Shortcut for --agent-mode plan",
+    )
     parser.add_argument(
         "--repl",
         action="store_true",
@@ -2674,6 +3186,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
         help="Verbose status output (rationale, prompt preview, trace id)",
     )
+    _add_agent_mode_flags(p_run)
     p_run.add_argument("prompt", nargs="+", help="Prompt text (supports @route prefix)")
 
     p_council = subparsers.add_parser("council", help="Run parallel 3-model Tripartite Council fan-out at zero-cost")
@@ -2754,6 +3267,74 @@ def build_parser() -> argparse.ArgumentParser:
         "-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
         help="Verbose status detail and extra thinking/tool retention",
     )
+    _add_agent_mode_flags(p_tui)
+
+    p_harness = subparsers.add_parser(
+        "harness", help="Inspect or scaffold the canonical 8-component harness tree"
+    )
+    p_harness.add_argument("--dir", type=Path, default=None, help="Workspace root (default: current directory)")
+    _add_output_flags(p_harness)
+    harness_sub = p_harness.add_subparsers(dest="harness_action")
+
+    p_h_status = harness_sub.add_parser("status", help="Show harness components, skills, and hooks (default)")
+    p_h_status.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    _add_output_flags(p_h_status)
+
+    p_h_init = harness_sub.add_parser("init", help="Scaffold .nexus/ with memory, hooks, skills, and scripts")
+    p_h_init.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    p_h_init.add_argument("--overwrite", action="store_true", help="Overwrite existing scaffold files")
+    _add_output_flags(p_h_init)
+
+    p_h_skills = harness_sub.add_parser("skills", help="List discovered skills or print one SKILL.md body")
+    p_h_skills.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    p_h_skills.add_argument("name", nargs="?", default=None, help="Skill name to print")
+    _add_output_flags(p_h_skills)
+
+    p_h_hooks = harness_sub.add_parser("hooks", help="List configured hooks per harness event")
+    p_h_hooks.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    _add_output_flags(p_h_hooks)
+
+    p_h2 = subparsers.add_parser(
+        "h2", help="Run Harness² recursive agent harnessing or manage its experience library"
+    )
+    p_h2.add_argument("--dir", type=Path, default=None, help="Workspace root (default: current directory)")
+    _add_output_flags(p_h2)
+    h2_sub = p_h2.add_subparsers(dest="h2_action")
+
+    p_h2_run = h2_sub.add_parser("run", help="Run one two-level Harness² recursion (default)")
+    p_h2_run.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    p_h2_run.add_argument("--domain", default="general", help="Experience domain (default: general)")
+    p_h2_run.add_argument("--k", type=int, default=1, help="Proposal budget multiplier (default: 1)")
+    p_h2_run.add_argument(
+        "--mode", choices=["parallel", "sequential"], default="parallel", help="Execution shape"
+    )
+    p_h2_run.add_argument(
+        "-r", "--route", default=argparse.SUPPRESS, help="Task route (default: code)"
+    )
+    p_h2_run.add_argument("--proposer-route", default="free-reason", help="Proposer route")
+    p_h2_run.add_argument("--composer-route", default="reason", help="Contrastive composer route")
+    p_h2_run.add_argument("--verify-cmd", default="", help="Shell command that must exit 0 (shlex-split)")
+    p_h2_run.add_argument(
+        "--no-experience", action="store_true", help="Do not record a distilled lesson"
+    )
+    p_h2_run.add_argument("--max-tokens", type=int, default=120000, help="Token budget (default: 120000)")
+    p_h2_run.add_argument(
+        "--dry-run", action="store_true", default=argparse.SUPPRESS,
+        help="Simulate the recursion without calling model backends",
+    )
+    _add_output_flags(p_h2_run)
+    p_h2_run.add_argument("task", nargs="+", help="Task text")
+
+    p_h2_exp = h2_sub.add_parser("experience", help="List experience domains or show one domain")
+    p_h2_exp.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    p_h2_exp.add_argument("--domain", default="", help="Show one domain's recent lessons")
+    _add_output_flags(p_h2_exp)
+
+    p_h2_prom = h2_sub.add_parser("promote", help="Preview or promote a domain's lessons into project memory")
+    p_h2_prom.add_argument("--dir", type=Path, default=argparse.SUPPRESS, help="Workspace root")
+    p_h2_prom.add_argument("domain", help="Experience domain to promote")
+    p_h2_prom.add_argument("--write", action="store_true", help="Append the lessons to .nexus/memory.md")
+    _add_output_flags(p_h2_prom)
 
     p_doctor = subparsers.add_parser("doctor", help="Audit binaries, routes, local endpoints, and Nexus state")
     p_doctor.add_argument(
@@ -2761,6 +3342,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Trim events.jsonl to newest 2000 lines",
     )
     p_doctor.add_argument("--keep-lines", type=int, default=2000)
+    p_doctor.add_argument(
+        "--clean-stale", action="store_true",
+        help="Reset poisoned shadow logs, prune oversized events, and remove idle lock files",
+    )
     p_doctor.add_argument("--sim", type=Path, default=None, help="SIM ledger path to audit")
     p_doctor.add_argument("--json", action="store_true", help="Output audit summary as JSON")
     _add_output_flags(p_doctor)
@@ -2928,6 +3513,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _call_run_tui(run_tui_func, **kwargs) -> int:
+    """Call `run_tui`, tolerating builds that do not yet expose `agent_mode`."""
+    try:
+        import inspect
+
+        params = inspect.signature(run_tui_func).parameters
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if "agent_mode" not in params and not accepts_extra:
+            kwargs.pop("agent_mode", None)
+    except (TypeError, ValueError):
+        kwargs.pop("agent_mode", None)
+    return run_tui_func(**kwargs)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     known_subcommands = {
@@ -2945,12 +3546,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         "bench",
         "errata",
         "assay",
+        "harness",
+        "h2",
     }
 
     # Allow bare `nexus "@reason Prompt"` or `nexus "Prompt"` shorthand, including
     # when global flags come first (`nexus --dry-run "@code hello"`). Walk past
     # flags and their values to find the first positional token.
-    value_flags = {"--events-file", "-r", "--route", "--profile", "--ui"}
+    value_flags = {"--events-file", "-r", "--route", "--profile", "--ui", "--agent-mode"}
     position = 0
     implicit_index: Optional[int] = None
     while position < len(raw_args):
@@ -2981,6 +3584,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     profile_name = getattr(args, "profile", None)
     sticky_flag = bool(getattr(args, "sticky", False))
+    agent_mode = str(getattr(args, "agent_mode", "build") or "build")
 
     try:
         if args.subcommand == "profile":
@@ -2998,13 +3602,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.subcommand == "bench":
             return cmd_bench(args)
 
+        if args.subcommand == "harness":
+            return cmd_harness(args)
+
+        if args.subcommand == "h2":
+            return cmd_h2(args)
+
         if args.subcommand == "tui":
             try:
                 from nexus.tui import run_tui
             except ImportError as exc:
                 print(f"nexus: full-screen TUI unavailable ({exc}); try `nexus --repl`", file=sys.stderr)
                 return 2
-            return run_tui(
+            return _call_run_tui(
+                run_tui,
                 events_path=args.events_file,
                 dry_run=args.dry_run,
                 verbosity=tui_verbosity,
@@ -3013,6 +3624,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 profile=profile_name,
                 entity_mode=False if sticky_flag else None,
                 ui_mode=getattr(args, "ui", None),
+                agent_mode=agent_mode,
             )
 
         if args.subcommand == "routes":
@@ -3067,6 +3679,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 verbosity=verbosity,
                 unified=bool(getattr(args, "unified", False)),
                 profile=selected_profile,
+                agent_mode=agent_mode,
             )
 
         if args.subcommand == "run":
@@ -3085,6 +3698,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 allow_fallback=not getattr(args, "no_fallback", False),
                 out_file=getattr(args, "out", None),
                 profile=selected_profile,
+                agent_mode=agent_mode,
             )
 
         # No subcommand: prefer the full-screen TUI on an interactive terminal,
@@ -3095,13 +3709,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             except ImportError:
                 pass
             else:
-                return run_tui(
+                return _call_run_tui(
+                    run_tui,
                     events_path=args.events_file,
                     dry_run=args.dry_run,
                     verbosity=tui_verbosity,
                     profile=profile_name,
                     entity_mode=False if sticky_flag else None,
                     ui_mode=getattr(args, "ui", None),
+                    agent_mode=agent_mode,
                 )
 
         return run_repl(
@@ -3111,6 +3727,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             verbosity=verbosity,
             profile_name=profile_name,
             sticky=sticky_flag,
+            agent_mode=agent_mode,
         )
     except KeyboardInterrupt:
         print("\n[nexus] ^C Interrupted.", file=sys.stderr)

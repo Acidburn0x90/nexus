@@ -279,6 +279,7 @@ def test_tui_config_roundtrip_and_defaults(tmp_path: Path) -> None:
         "profile": "default",
         "entity_mode": True,
         "ui_mode": "webui",
+        "agent_mode": "build",
     }
 
     sessions.save_tui_config({"theme": "solar", "verbosity": 2}, path=path)

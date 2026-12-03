@@ -34,6 +34,7 @@ def run_tui(
     profile: Optional[str] = None,
     entity_mode: Optional[bool] = None,
     ui_mode: Optional[str] = None,
+    agent_mode: Optional[str] = None,
 ) -> int:
     """Run the full-screen Nexus TUI and return a process exit code."""
     NexusApp(
@@ -50,5 +51,6 @@ def run_tui(
         profile=profile,
         entity_mode=entity_mode,
         ui_mode=ui_mode,
+        agent_mode=agent_mode,
     ).run()
     return 0

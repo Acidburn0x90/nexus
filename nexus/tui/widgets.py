@@ -43,7 +43,7 @@ from textual.widgets.option_list import Option
 from nexus.backends import ExecutionResult
 from nexus.events import DEFAULT_EVENTS_PATH, read_events, reconstruct_tree
 from nexus.router import list_opencode_models, load_routes
-from nexus.sessions import TuiSession
+from nexus.sessions import TuiSession, normalize_agent_mode
 from nexus.square import read_board, read_square
 from nexus.tui.themes import normalize_tier, quota_markup, tier_color
 from nexus.visualizer import (
@@ -1828,6 +1828,7 @@ class ComposerBox(Vertical):
         self._profile_name: str = "default"
         self._pinned_route: Optional[str] = None
         self._last_route: Optional[str] = None
+        self._agent_mode: str = "build"
 
     def compose(self) -> ComposeResult:
         yield ComposerTextArea(id="composer-input")
@@ -1883,6 +1884,8 @@ class ComposerBox(Vertical):
             text += f" [dim]· think:{escape(self._think_label)}[/]"
         if self._attach_name:
             text += f" [dim]· +{escape(self._attach_name)}[/]"
+        if self._agent_mode == "plan":
+            text += " [bold]· PLAN[/]"
         return text
 
     def _timer_text(self) -> str:
@@ -1956,6 +1959,15 @@ class ComposerBox(Vertical):
         self._pinned_route = pinned_route
         self._last_route = last_route
         self._sync_tier()
+        self._sync_meta()
+
+    def set_agent_mode(self, mode: str) -> None:
+        """Show the read-only PLAN badge without changing the strip height.
+
+        Build mode adds nothing to the meta strip, so the default layout stays
+        byte-identical; plan mode appends one dim badge on the same line.
+        """
+        self._agent_mode = normalize_agent_mode(mode)
         self._sync_meta()
 
     def _sync_tier(self) -> None:

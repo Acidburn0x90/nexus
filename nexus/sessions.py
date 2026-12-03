@@ -28,7 +28,17 @@ DEFAULT_TUI_CONFIG: dict[str, Any] = {
     "profile": "default",
     "entity_mode": True,
     "ui_mode": "webui",
+    "agent_mode": "build",
 }
+
+
+def normalize_agent_mode(value: Any) -> str:
+    """Return only the two supported agent modes, defaulting to ``build``.
+
+    A missing, empty, or unknown value never raises: legacy session and config
+    documents (written before agent modes existed) simply load in build mode.
+    """
+    return "plan" if str(value or "").strip().lower() == "plan" else "build"
 
 
 @dataclass
@@ -65,9 +75,13 @@ class TuiSession:
     premium_spans: int = 0
     profile: str = "default"
     entity_mode: bool = True
+    agent_mode: str = "build"
     pinned_route: Optional[str] = None
     last_route: Optional[str] = None
     items: list[TranscriptItem] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.agent_mode = normalize_agent_mode(self.agent_mode)
 
 
 def new_session(title: str = "New session") -> TuiSession:
@@ -105,6 +119,7 @@ def _session_from_dict(data: Any) -> Optional[TuiSession]:
     }
     if "premium_spans" not in values and "argon_spans" in data:
         values["premium_spans"] = int(data.get("argon_spans") or 0)
+    values["agent_mode"] = normalize_agent_mode(values.get("agent_mode"))
     raw_items = data.get("items")
     items = []
     if isinstance(raw_items, list):
@@ -167,7 +182,14 @@ def save_sessions(
         )
         retained = set(ordered[-max_sessions:]) if max_sessions > 0 else set()
         keep = [session for index, session in enumerate(keep) if index in retained]
-    payload = json.dumps([asdict(session) for session in keep], indent=2, ensure_ascii=False)
+    payload = json.dumps(
+        [
+            {**asdict(session), "agent_mode": normalize_agent_mode(session.agent_mode)}
+            for session in keep
+        ],
+        indent=2,
+        ensure_ascii=False,
+    )
     _atomic_write(target, payload + "\n")
 
 
@@ -185,10 +207,12 @@ def load_tui_config(path: Optional[Path] = None) -> dict:
         return config
     if isinstance(data, dict):
         config.update(data)
+    config["agent_mode"] = normalize_agent_mode(config.get("agent_mode"))
     return config
 
 
 def save_tui_config(cfg: dict, path: Optional[Path] = None) -> None:
     """Atomically save the TUI config."""
     target = Path(path) if path is not None else DEFAULT_TUI_CONFIG_PATH
-    _atomic_write(target, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    clean = {**cfg, "agent_mode": normalize_agent_mode(cfg.get("agent_mode"))}
+    _atomic_write(target, json.dumps(clean, indent=2, ensure_ascii=False) + "\n")
