@@ -15,6 +15,7 @@ import time
 
 from textual.widgets import Input, Static
 
+from nexus.backends import ExecutionResult
 from nexus.sessions import (
     DEFAULT_TUI_CONFIG,
     TuiSession,
@@ -25,8 +26,17 @@ from nexus.sessions import (
     save_sessions,
     save_tui_config,
 )
+import nexus.tui.app as tui_app
 from nexus.tui.app import NexusApp
-from nexus.tui.widgets import ComposerBox
+from nexus.tui.modals import HelpModal
+from nexus.tui.widgets import (
+    AssistantMessageCard,
+    ComposerBox,
+    ThinkingDots,
+    ThinkingGroup,
+    ToolActivityGroup,
+    _thinking_markup,
+)
 
 ROUTES_PATH = Path(__file__).resolve().parents[1] / "config" / "routes.json"
 
@@ -328,3 +338,179 @@ def test_layout_is_clean_at_both_sizes(tmp_path: Path) -> None:
 
     for size in ((80, 24), (120, 40)):
         asyncio.run(check(size))
+
+
+# -- 1. loading-icon glyphs and routing-indicator cleanup --------------------
+
+
+def test_spinner_glyphs_are_single_cell_and_routing_indicator_clears(
+    tmp_path: Path,
+) -> None:
+    markup = "\n".join(_thinking_markup(frame) for frame in range(12))
+    assert "●" not in markup and "○" not in markup
+    assert "⠋" in markup
+
+    composer = ComposerBox()
+    composer._busy_running = True
+    composer._run_started = time.monotonic()
+    composer._run_label = "routing @code"
+    frames = []
+    for frame in range(12):
+        composer._spin_frame = frame
+        frames.append(composer._timer_text())
+    timer_text = "\n".join(frames)
+    assert "●" not in timer_text and "○" not in timer_text
+    assert "routing @code" in timer_text
+
+    async def scenario() -> None:
+        app = make_app(tmp_path)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_until(pilot, lambda: app._transcript() is not None, 3.0)
+            session_id = app.active_id
+            indicator = ThinkingDots(label="routing")
+            app._transcript().mount(indicator)
+            await pilot.pause()
+            app._routing_indicators[session_id] = indicator
+
+            app._mount_single(
+                ToolActivityGroup(paired_thinking=True),
+                AssistantMessageCard(show_thinking_dots=False),
+                session_id,
+                ThinkingGroup(),
+            )
+            await pilot.pause()
+
+            assert session_id not in app._routing_indicators
+            assert await wait_until(
+                pilot,
+                lambda: indicator.parent is None
+                and indicator not in app._transcript().children,
+                2.0,
+            )
+
+    asyncio.run(scenario())
+
+
+# -- 2. AGY-style separate thinking and tools panes -------------------------
+
+
+def test_thinking_group_sits_above_tools_without_duplicate_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def fake_execute(trace_id, route_label, route_cfg, prompt, **kwargs):
+        on_stream = kwargs.get("on_stream")
+        if on_stream is not None:
+            on_stream("thinking", "Compare the options")
+            on_stream("tool", "read app.py")
+            on_stream("thinking", "Then check the tests")
+            on_stream("text", "final answer")
+        return ExecutionResult(
+            trace_id=trace_id,
+            span_id="span_test",
+            route=route_label,
+            backend=str(route_cfg.get("backend", "opencode")),
+            model=str(route_cfg.get("model", "")),
+            quota_tier=str(route_cfg.get("quota_tier", "FREE")),
+            status="DONE",
+            output="final answer",
+            elapsed_ms=5,
+        )
+
+    monkeypatch.setattr(tui_app, "execute_route", fake_execute)
+
+    async def scenario() -> None:
+        app = make_app(tmp_path, ui_mode="webui", verbosity=1)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_until(pilot, lambda: bool(app.query(ComposerBox)), 3.0)
+            await submit(pilot, app, "@code show off the panes")
+            assert await wait_until(pilot, lambda: not app._busy, 8.0)
+            await pilot.pause(0.2)
+
+            thinking = list(app.query(ThinkingGroup))[-1]
+            tools = list(app.query(ToolActivityGroup))[-1]
+            assistant = list(app.query(AssistantMessageCard))[-1]
+
+            assert await wait_until(
+                pilot,
+                lambda: thinking.region.height > 0
+                and tools.region.height > 0
+                and assistant.region.height > 0,
+                3.0,
+            )
+            assert thinking.display is True
+            assert tools.display is True
+            assert thinking.collapsed is False
+            assert tools.collapsed is False
+            assert thinking.region.y < tools.region.y < assistant.region.y
+
+            assert "Thought for" in str(thinking.title)
+            assert thinking._cognitive_ms >= 0
+            tool_body = str(tools._body.content)
+            assert "1." in tool_body and "read app.py" in tool_body
+            assert "Compare the options" not in tool_body
+            assert "Then check the tests" not in tool_body
+
+    asyncio.run(scenario())
+
+
+# -- 3. help modal never wraps ----------------------------------------------
+
+
+def test_help_modal_never_wraps_at_narrow_and_wide_sizes(tmp_path: Path) -> None:
+    async def check(size: tuple[int, int]) -> None:
+        app = make_app(tmp_path / f"{size[0]}x{size[1]}")
+        async with app.run_test(size=size) as pilot:
+            await wait_until(pilot, lambda: bool(app.query(ComposerBox)), 3.0)
+            app.push_screen(HelpModal())
+            assert await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, HelpModal)
+                and bool(app.screen.query("#help-body")),
+                3.0,
+            )
+            await pilot.pause()
+
+            body = app.screen.query_one("#help-body", Static)
+            dialog = app.screen.query_one(".help-dialog")
+            lines = str(body.content).splitlines()
+            assert lines
+            assert body.virtual_size.height == len(lines)
+            inner_width = dialog.region.width - 4
+            assert inner_width > 0
+            assert all(len(line) <= inner_width for line in lines)
+
+    for size in ((80, 24), (100, 30), (120, 40)):
+        asyncio.run(check(size))
+
+
+# -- 4. sticky auto-scroll ---------------------------------------------------
+
+
+def test_sticky_auto_scroll_follows_output_but_respects_manual_scroll(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        app = make_app(tmp_path)
+        async with app.run_test(size=(100, 24)) as pilot:
+            await wait_until(pilot, lambda: app._transcript() is not None, 3.0)
+            transcript = app._transcript()
+            assert transcript is not None
+            transcript.mount(Static("\n".join(f"line {i}" for i in range(200))))
+            await pilot.pause()
+            transcript.scroll_end(animate=False)
+            await pilot.pause()
+            assert transcript.max_scroll_y > 20
+
+            app._auto_scroll_if_pinned()
+            transcript.mount(Static("fresh streamed output"))
+            await pilot.pause(0.3)
+            assert transcript.scroll_y == transcript.max_scroll_y
+
+            transcript.scroll_to(y=0, animate=False)
+            await pilot.pause()
+            assert transcript.scroll_y == 0
+            app._auto_scroll_if_pinned()
+            await pilot.pause(0.3)
+            assert transcript.scroll_y == 0
+
+    asyncio.run(scenario())

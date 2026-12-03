@@ -1067,31 +1067,45 @@ def _arg_int(args: dict[str, Any], key: str, default: int) -> int:
         return default
 
 
+def _count_lines(value: object) -> int:
+    text = str(value or "")
+    return len(text.splitlines())
+
+
 def _summarize(name: str, args: dict[str, Any], result: dict[str, Any]) -> str:
     if not result.get("ok"):
         return f"{name} · error: {str(result.get('error', 'failed'))[:80]}"
     if name == "read_file":
         return (
-            f"read_file · {result.get('path')} "
-            f"(L{result.get('start_line')}-{result.get('end_line')}"
-            f"/{result.get('total_lines')})"
+            f"read_file  {result.get('path')} "
+            f"(L{result.get('start_line')}-{result.get('end_line')})"
         )
     if name == "list_dir":
         return f"list_dir · {result.get('path')} ({len(result.get('entries', []))} entries)"
     if name == "glob_files":
-        return f"glob_files · {result.get('pattern')} ({len(result.get('files', []))} files)"
+        return f"glob_files  {result.get('pattern')} -> {len(result.get('files', []))} files"
     if name == "grep_search":
         return (
-            f"grep_search · {result.get('pattern')} "
-            f"({len(result.get('matches', []))} matches)"
+            f"grep_search  /{result.get('pattern')}/ "
+            f"-> {len(result.get('matches', []))} matches"
         )
     if name == "write_file":
-        return f"write_file · {result.get('path')} ({result.get('bytes', 0)} B)"
+        lines = _count_lines(args.get("content"))
+        return (
+            f"write_file  {result.get('path')} "
+            f"({lines} lines, {result.get('bytes', 0)} B)"
+        )
     if name == "edit_file":
-        return f"edit_file · {result.get('path')} ({result.get('replacements', 0)} replacements)"
+        added = _count_lines(args.get("replace"))
+        removed = _count_lines(args.get("search"))
+        return (
+            f"edit_file  {result.get('path')} "
+            f"(+{added}/-{removed}, {result.get('replacements', 0)}x)"
+        )
     if name == "run_command":
+        command = str(args.get("command", "")).strip()
         timeout_note = " (timeout)" if result.get("timed_out") else ""
-        return f"run_command · exit {result.get('exit_code')}{timeout_note}"
+        return f"run_command  $ {command[:110]} -> exit {result.get('exit_code')}{timeout_note}"
     if name == "send_file":
         relative = result.get("relative") or result.get("path")
         return f"send_file · {relative} ({result.get('bytes', 0)} B)"

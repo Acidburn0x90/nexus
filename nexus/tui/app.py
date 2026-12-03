@@ -120,6 +120,7 @@ from nexus.tui.widgets import (
     SuggestionItem,
     SuggestionPopup,
     ThinkingDots,
+    ThinkingGroup,
     ToolActivityGroup,
     UserMessageCard,
 )
@@ -407,6 +408,8 @@ class NexusApp(App[None]):
         self._disable_tooltips = True
         # Live "routing" spinners owned by `_begin_submission`, keyed by session.
         self._routing_indicators: dict[str, ThinkingDots] = {}
+        # Coalesces sticky auto-scroll requests while output streams.
+        self._auto_scroll_timer: Any = None
 
     # -- layout ------------------------------------------------------------
 
@@ -460,6 +463,12 @@ class NexusApp(App[None]):
             self._sidebar_tree_timer = None
         for session_id in list(self._routing_indicators):
             self._clear_routing_indicator(session_id)
+        if self._auto_scroll_timer is not None:
+            try:
+                self._auto_scroll_timer.stop()
+            except Exception:  # pragma: no cover - timer already gone
+                pass
+            self._auto_scroll_timer = None
 
     def _set_mouse_over(self, widget: Any, hover_widget: Any) -> None:
         """Skip Textual's hover restyle pass when the hovered widget has not changed."""
@@ -706,6 +715,33 @@ class NexusApp(App[None]):
         except (NoMatches, RuntimeError):
             pass
 
+    def _auto_scroll_if_pinned(self) -> None:
+        """Follow streaming output only while the user stays near the bottom."""
+        transcript = self._transcript()
+        if transcript is None or not transcript.is_mounted:
+            return
+        try:
+            distance = transcript.max_scroll_y - transcript.scroll_y
+        except Exception:  # pragma: no cover - layout not ready yet
+            return
+        if distance > 6:
+            # The user scrolled up to read earlier output; respect that.
+            return
+        if self._auto_scroll_timer is None:
+            self._auto_scroll_timer = self.set_timer(0.08, self._do_auto_scroll)
+
+    def _do_auto_scroll(self) -> None:
+        self._auto_scroll_timer = None
+        transcript = self._transcript()
+        if transcript is None or not transcript.is_mounted:
+            return
+        try:
+            if transcript.max_scroll_y - transcript.scroll_y > 6:
+                return
+            transcript.scroll_end(animate=False)
+        except Exception:  # pragma: no cover - layout not ready yet
+            return
+
     def _render_active_session(self) -> None:
         """Rebuild #transcript from the active session's stored items.
 
@@ -746,43 +782,55 @@ class NexusApp(App[None]):
             return
         widgets = []
         for item in session.items:
-            widget = self._widget_for_item(item)
-            if widget is not None:
-                widgets.append(widget)
+            widgets.extend(self._widgets_for_item(item))
         if widgets:
             transcript.mount(*widgets)
         self._sync_empty_state()
         self.call_after_refresh(self._sync_council_layout)
         self._scroll_transcript()
 
-    def _widget_for_item(self, item: TranscriptItem) -> Optional[Any]:
+    def _widgets_for_item(self, item: TranscriptItem) -> list[Any]:
         kind = (item.kind or "assistant").lower()
         if kind == "user":
-            return UserMessageCard(
-                item.content,
-                route=item.route,
-                quota_tier=item.quota_tier,
-                timestamp=item.ts,
-            )
+            return [
+                UserMessageCard(
+                    item.content,
+                    route=item.route,
+                    quota_tier=item.quota_tier,
+                    timestamp=item.ts,
+                )
+            ]
         if kind == "routing":
             pill = RoutingPill()
             pill.set_decision(item.route, item.model, item.content, item.quota_tier)
-            return pill
+            return [pill]
         if kind == "tools":
+            widgets: list[Any] = []
+            thought: Optional[ThinkingGroup] = None
+            if item.thinking:
+                thought = ThinkingGroup(verbosity=self.verbosity)
+                thought.append_thinking(item.thinking)
+                thought.finalize(item.status)
+                thought.collapsed = (self._ui_mode == "webui") or not (
+                    self.verbosity >= 1
+                )
+                widgets.append(thought)
             group = ToolActivityGroup(
-                collapsed=(self._ui_mode == "webui") or not (
-                    self.verbosity >= 1 and bool(item.thinking or item.tools)
-                ),
                 verbosity=self.verbosity,
+                paired_thinking=True,
             )
             for tool in item.tools:
                 group.add_tool(tool)
             if item.thinking:
                 group.append_thinking(item.thinking)
             group.finalize(item.status, item.elapsed_ms)
-            return group
+            group.collapsed = (self._ui_mode == "webui") or not (
+                self.verbosity >= 1 and bool(item.thinking or item.tools)
+            )
+            widgets.append(group)
+            return widgets
         if kind == "assistant":
-            card = AssistantMessageCard(item.content)
+            card = AssistantMessageCard(item.content, show_thinking_dots=False)
             card.finalize(
                 status=item.status,
                 route=item.route,
@@ -793,7 +841,7 @@ class NexusApp(App[None]):
                 tokens_out=item.tokens_out,
                 tools_count=len(item.tools),
             )
-            return card
+            return [card]
         if kind == "council":
             card = CouncilGridCard()
             for seat in item.council_seats:
@@ -801,10 +849,10 @@ class NexusApp(App[None]):
                 result = self._execution_result_from(seat)
                 if result is not None:
                     card.finalize_seat(name, result)
-            return card
+            return [card]
         if item.content:
-            return Static(escape(item.content), classes="system-note")
-        return None
+            return [Static(escape(item.content), classes="system-note")]
+        return []
 
     @staticmethod
     def _execution_result_from(payload: dict) -> Optional[ExecutionResult]:
@@ -1317,13 +1365,20 @@ class NexusApp(App[None]):
 
     def action_toggle_tools(self) -> None:
         groups = list(self.query(ToolActivityGroup))
-        if not groups:
+        thoughts = list(self.query(ThinkingGroup))
+        if not groups and not thoughts:
             self.notify("No tool activity in this session", timeout=2)
             return
-        expand = any(group.collapsed for group in groups)
-        for group in groups:
-            group.set_expanded(expand)
-        self.notify(f"{'Expanded' if expand else 'Collapsed'} {len(groups)} tool group(s)", timeout=2)
+        panels = [group for group in [*thoughts, *groups] if group.display]
+        if not panels:
+            panels = [*thoughts, *groups]
+        expand = any(panel.collapsed for panel in panels)
+        for panel in panels:
+            panel.set_expanded(expand)
+        self.notify(
+            f"{'Expanded' if expand else 'Collapsed'} {len(panels)} activity group(s)",
+            timeout=2,
+        )
 
     def action_cycle_verbosity(self) -> None:
         self._set_verbosity((self.verbosity + 1) % 3)
@@ -1391,6 +1446,8 @@ class NexusApp(App[None]):
         if transcript is not None:
             for group in transcript.query(ToolActivityGroup):
                 group.set_verbosity(self.verbosity)
+            for thought in transcript.query(ThinkingGroup):
+                thought.set_verbosity(self.verbosity)
         self._update_hints()
         label = _LLM_VERBOSITY_LABELS.get(self.verbosity, "default")
         thinking_label = {
@@ -2343,6 +2400,7 @@ class NexusApp(App[None]):
         self,
         tools: ToolActivityGroup,
         assistant: AssistantMessageCard,
+        thinking: Optional[ThinkingGroup] = None,
     ) -> tuple[Callable[[str, str], None], Callable[[], None], list[str], list[str], dict[str, str]]:
         """Create debounced stream callbacks shared by single and ensemble turns."""
         tool_log: list[str] = []
@@ -2368,10 +2426,14 @@ class NexusApp(App[None]):
                 state["text_len"] = 0
                 state["last_text"] = time.monotonic()
             self._ui(assistant.append_text, payload)
+            self._ui(self._auto_scroll_if_pinned)
 
         def _update_thinking(payload: str, total: int) -> None:
+            if thinking is not None:
+                thinking.append_thinking(payload)
             tools.append_thinking(payload)
             assistant.set_thinking_progress(total)
+            self._auto_scroll_if_pinned()
 
         def _flush_think() -> None:
             with buf_lock:
@@ -2390,6 +2452,8 @@ class NexusApp(App[None]):
 
         def _on_stream(kind: str, chunk: str) -> None:
             if kind == "text":
+                if thinking is not None:
+                    self._ui(thinking.pause_timing)
                 now = time.monotonic()
                 with buf_lock:
                     text_buf.append(chunk)
@@ -2409,8 +2473,11 @@ class NexusApp(App[None]):
                     _flush_think()
             elif kind == "tool":
                 _flush_all()
+                if thinking is not None:
+                    self._ui(thinking.pause_timing)
                 tool_log.append(chunk)
                 self._ui(tools.add_tool, chunk)
+                self._ui(self._auto_scroll_if_pinned)
             elif kind == "session":
                 backend_session["id"] = chunk
             elif kind == "status":
@@ -2456,15 +2523,13 @@ class NexusApp(App[None]):
             path=self.events_path,
         )
 
-        tools = ToolActivityGroup(
-            collapsed=(self._ui_mode == "webui") or (self.verbosity == 0),
-            verbosity=self.verbosity,
-        )
-        assistant = AssistantMessageCard()
-        self._ui(self._mount_single, tools, assistant, session_id)
+        tools = ToolActivityGroup(verbosity=self.verbosity, paired_thinking=True)
+        thinking = ThinkingGroup(verbosity=self.verbosity)
+        assistant = AssistantMessageCard(show_thinking_dots=False)
+        self._ui(self._mount_single, tools, assistant, session_id, thinking)
 
         _on_stream, _flush_all, tool_log, thinking_log, backend_session = self._make_stream_handlers(
-            tools, assistant
+            tools, assistant, thinking
         )
 
         def _on_event(_event: dict) -> None:
@@ -2580,6 +2645,7 @@ class NexusApp(App[None]):
             (route_key, route_cfg),
             backend_session["id"] or result.session_id or prior_backend_session,
             entity_turn=(is_entity and not pinned),
+            thinking=thinking,
         )
 
     def _run_council(
@@ -2888,14 +2954,12 @@ class NexusApp(App[None]):
             path=self.events_path,
         )
 
-        tools = ToolActivityGroup(
-            collapsed=(self._ui_mode == "webui") or (self.verbosity == 0),
-            verbosity=self.verbosity,
-        )
-        assistant = AssistantMessageCard()
-        self._ui(self._mount_single, tools, assistant, session_id)
+        tools = ToolActivityGroup(verbosity=self.verbosity, paired_thinking=True)
+        thinking = ThinkingGroup(verbosity=self.verbosity)
+        assistant = AssistantMessageCard(show_thinking_dots=False)
+        self._ui(self._mount_single, tools, assistant, session_id, thinking)
         _on_stream, _flush_all, tool_log, thinking_log, backend_session = self._make_stream_handlers(
-            tools, assistant
+            tools, assistant, thinking
         )
 
         def _on_event(_event: dict) -> None:
@@ -3058,6 +3122,7 @@ class NexusApp(App[None]):
             (synth_key, synth_cfg),
             backend_session["id"] or synth_res.session_id or prior_synth_session,
             entity_turn=True,
+            thinking=thinking,
         )
 
     # -- worker -> UI callbacks -------------------------------------------
@@ -3099,18 +3164,24 @@ class NexusApp(App[None]):
         tools: ToolActivityGroup,
         assistant: AssistantMessageCard,
         session_id: Optional[str] = None,
+        thinking: Optional[ThinkingGroup] = None,
     ) -> None:
-        if session_id is not None and self.active_id != session_id:
-            return
-        self._mount(tools, assistant)
+        if session_id is not None:
+            self._clear_routing_indicator(session_id)
+            if self.active_id != session_id:
+                return
+        widgets = [thinking, tools, assistant] if thinking is not None else [tools, assistant]
+        self._mount(*widgets)
 
     def _mount_council(
         self,
         card: CouncilGridCard,
         session_id: Optional[str] = None,
     ) -> None:
-        if session_id is not None and self.active_id != session_id:
-            return
+        if session_id is not None:
+            self._clear_routing_indicator(session_id)
+            if self.active_id != session_id:
+                return
         self._mount(card)
         try:
             self.call_after_refresh(card.set_stacked, (self.size.width or 0) < 110)
@@ -3177,10 +3248,17 @@ class NexusApp(App[None]):
         backend_session_id: Optional[str],
         *,
         entity_turn: bool = False,
+        thinking: Optional[ThinkingGroup] = None,
     ) -> None:
         ok = bool(results) and all(result.status == "DONE" for result in results)
 
         self._clear_routing_indicator(session_id)
+
+        if thinking is not None and thinking.is_mounted:
+            thinking.finalize(results[0].status if results else "FAIL")
+            thinking.collapsed = not (
+                (not ok) or (self.verbosity >= 1 and thinking.has_activity)
+            )
 
         if tools_widget is not None and tools_widget.is_mounted:
             primary = results[0] if results else None
@@ -3279,6 +3357,7 @@ class NexusApp(App[None]):
             self._refresh_sidebar(tree=True, square=True)
         self._save_sessions()
         self._sync_state()
+        self._auto_scroll_if_pinned()
         self._scroll_transcript()
         self._focus_composer()
 

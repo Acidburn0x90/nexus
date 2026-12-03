@@ -34,7 +34,9 @@
         "fix",
         "bug",
         "bash",
-        "python"
+        "python",
+        "test",
+        "tests"
       ],
       "description": "Default implementation and shell work",
       "principle": "Default for new implementation work in an existing codebase; one file or a small set."
@@ -109,14 +111,13 @@
       "model": "opencode-go/minimax-m3.1-flash",
       "fallback": "opencode/hy4-flash-free",
       "quota_tier": "GO",
-      "timeout_s": 120,
+      "timeout_s": 300,
       "keywords": [
         "long",
         "document",
         "log",
         "transcript",
-        "digest",
-        "read"
+        "digest"
       ],
       "description": "Long-context synthesis over documents and logs"
     },
@@ -174,12 +175,12 @@
   "precedence": [
     "triage",
     "vision",
-    "context",
-    "free-reason",
     "reason",
     "refactor",
-    "fast-code",
     "code",
+    "fast-code",
+    "free-reason",
+    "context",
     "local",
     "ollama",
     "premium"

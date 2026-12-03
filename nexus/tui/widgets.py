@@ -87,21 +87,26 @@ _STATUS_ICONS = {
 
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-_DOT_FRAMES: tuple[str, ...] = (
-    "[#38bdf8]●[/][dim] ○ ○[/]",
-    "[dim]○ [/][#38bdf8]●[/][dim] ○[/]",
-    "[dim]○ ○ [/][#38bdf8]●[/]",
-    "[dim]○ [/][#38bdf8]●[/][dim] ○[/]",
-)
+# Plain ASCII only: the old `●` / `○` frames are ambiguous-width glyphs and
+# shifted the spinner row by one cell on several terminals. Kept unused so
+# external imports keep working without ever rendering circles.
+_DOT_FRAMES: tuple[str, ...] = (".  ", " . ", "  .", " . ")
 
 
 def _thinking_markup(frame: int, label: str = "thinking") -> str:
-    """Render one frame of the braille spinner + pulsing dots strip."""
+    """Render one frame of the braille spinner plus a plain text label."""
     spin = _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
-    dots = _DOT_FRAMES[frame % len(_DOT_FRAMES)]
     if label:
-        return f"[#38bdf8]{spin}[/] [dim]{escape(label)}[/]  {dots}"
-    return f"[#38bdf8]{spin}[/]  {dots}"
+        return f"[#38bdf8]{spin}[/] [dim]{escape(label)}[/]"
+    return f"[#38bdf8]{spin}[/]"
+
+
+def _clip_line(text: str, limit: int) -> str:
+    """Collapse whitespace and clip one line of tool/thinking detail."""
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)] + "…"
 
 
 def _status_icon(status: str) -> str:
@@ -796,6 +801,201 @@ class ThinkingDots(Static):
         self.display = False
 
 
+class ThinkingGroup(Collapsible):
+    """Dedicated cognitive sub-window that renders only the reasoning trace.
+
+    AGY keeps reasoning and tool execution in two separate panes. This group is
+    the reasoning pane: it sits strictly above `ToolActivityGroup` and tracks
+    pure cognitive time, pausing whenever a tool starts or text starts to
+    stream. It starts hidden so a model that emits no reasoning adds no clutter.
+    """
+
+    DEFAULT_CSS = """
+    ThinkingGroup {
+        height: auto;
+        background: $surface;
+        border-top: none;
+        border-left: solid $accent;
+        margin: 0 0 0 1;
+        padding: 0 1;
+    }
+    ThinkingGroup .thinking-body {
+        height: auto;
+        color: $text-muted;
+        padding: 0 0 0 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        verbosity: int = 1,
+        id: Optional[str] = None,
+        classes: Optional[str] = None,
+    ) -> None:
+        self._body = Static("", classes="thinking-body")
+        self._parts: list[str] = []
+        self._text: str = ""
+        self._thinking_chars: int = 0
+        self._verbosity = max(0, min(2, int(verbosity)))
+        self._status = "RUNNING"
+        self._active_since: Optional[float] = None
+        self._cognitive_ms: int = 0
+        self._refresh_timer: Any = None
+        self._last_body_markup: str = ""
+        self._last_title: str = "⠋ thinking"
+        self._spin_frame: int = 0
+        self._spin_timer: Any = None
+        super().__init__(
+            self._body,
+            title="⠋ thinking",
+            collapsed=True,
+            id=id,
+            classes=classes or "thinking-group",
+        )
+        self.display = False
+
+    @property
+    def has_activity(self) -> bool:
+        return bool(self._thinking_chars)
+
+    def _cancel_timer(self) -> None:
+        if self._refresh_timer is not None:
+            self._refresh_timer.stop()
+            self._refresh_timer = None
+
+    def _stop_spinner(self) -> None:
+        if self._spin_timer is not None:
+            self._spin_timer.stop()
+            self._spin_timer = None
+
+    def on_unmount(self) -> None:
+        self._cancel_timer()
+        self._stop_spinner()
+
+    def _start_spinner(self) -> None:
+        if (
+            self._spin_timer is None
+            and self.is_mounted
+            and self._status == "RUNNING"
+            and self._active_since is not None
+        ):
+            self._spin_timer = self.set_interval(0.18, self._advance_spinner)
+
+    def _advance_spinner(self) -> None:
+        if self._status != "RUNNING" or self._active_since is None or not self.is_mounted:
+            self._stop_spinner()
+            return
+        self._spin_frame += 1
+        self._refresh_title()
+
+    def _running_title(self) -> str:
+        spin = _SPINNER_FRAMES[self._spin_frame % len(_SPINNER_FRAMES)]
+        title = f"{spin} thinking"
+        if self._thinking_chars >= 1000:
+            title += f" · {format_tokens(self._thinking_chars)}c"
+        return title
+
+    def _done_title(self) -> str:
+        title = f"✓ Thought for {format_duration(self._cognitive_ms)}"
+        if self._thinking_chars >= 1000:
+            title += f" · {format_tokens(self._thinking_chars)}c"
+        return title
+
+    def _refresh_title(self) -> None:
+        if self._status == "RUNNING":
+            title = self._running_title()
+        elif self._thinking_chars:
+            title = self._done_title()
+        else:
+            title = "✓ no reasoning trace"
+        if title != self._last_title:
+            self.title = title
+            self._last_title = title
+
+    def _refresh_body(self, *, force: bool = False) -> None:
+        if not (force or self._parts or not self._last_body_markup):
+            return
+        if self._parts:
+            self._text += "".join(self._parts)
+            self._parts.clear()
+        thinking = self._text.strip()
+        if thinking:
+            cap = 16_000 if self._status != "RUNNING" else 8_000
+            shown = thinking[-cap:] if len(thinking) > cap else thinking
+            lines: list[str] = []
+            if len(thinking) > cap:
+                lines.append(
+                    f"[dim]… ({format_tokens(len(thinking) - cap)} earlier chars omitted)[/]"
+                )
+            lines.append(f"[dim italic]{escape(shown)}[/]")
+            body_markup = "\n".join(lines)
+        elif self._status == "RUNNING":
+            body_markup = _thinking_markup(self._spin_frame, "waiting")
+        else:
+            body_markup = "[dim]no reasoning trace[/]"
+        if body_markup != self._last_body_markup:
+            self._body.update(body_markup)
+            self._last_body_markup = body_markup
+
+    def _on_refresh_timer(self) -> None:
+        self._refresh_timer = None
+        self._refresh_body()
+
+    def append_thinking(self, chunk: str) -> None:
+        if not chunk:
+            return
+        resuming = self._active_since is None and self._thinking_chars > 0
+        if resuming:
+            chunk = "\n\n" + chunk
+        self._parts.append(chunk)
+        self._thinking_chars += len(chunk)
+        if self._active_since is None:
+            self._active_since = time.monotonic()
+        self._status = "RUNNING"
+        self.display = True
+        if self._verbosity >= 1:
+            self.collapsed = False
+        self._refresh_title()
+        if self.is_mounted and self._refresh_timer is None:
+            self._refresh_timer = self.set_timer(0.10, self._on_refresh_timer)
+        self._start_spinner()
+
+    def pause_timing(self) -> None:
+        """Stop the cognitive clock and freeze the title (tool/text gap)."""
+        if self._active_since is not None:
+            self._cognitive_ms += int((time.monotonic() - self._active_since) * 1000)
+            self._active_since = None
+        self._stop_spinner()
+        if self._thinking_chars:
+            title = self._done_title()
+            if title != self._last_title:
+                self.title = title
+                self._last_title = title
+
+    def finalize(self, status: str = "DONE") -> None:
+        self.pause_timing()
+        self._status = (status or "DONE").upper()
+        self._cancel_timer()
+        self._refresh_body(force=True)
+        self._refresh_title()
+
+    def set_verbosity(self, level: int) -> None:
+        self._verbosity = max(0, min(2, int(level)))
+        if self._verbosity >= 1 and self.has_activity:
+            self.collapsed = False
+        elif self._verbosity == 0:
+            self.collapsed = True
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.collapsed = not expanded
+
+    def on_mount(self) -> None:
+        self._refresh_body(force=True)
+        self._refresh_title()
+        self._start_spinner()
+
+
 class ToolActivityGroup(Collapsible):
     """Collapsible thinking + numbered tool-call group for one assistant turn."""
 
@@ -820,6 +1020,7 @@ class ToolActivityGroup(Collapsible):
         verbosity: int = 1,
         id: Optional[str] = None,
         classes: Optional[str] = None,
+        paired_thinking: bool = False,
     ) -> None:
         self._body = Static("", classes="tool-body")
         self._tools: list[str] = []
@@ -836,6 +1037,13 @@ class ToolActivityGroup(Collapsible):
         self._last_title: str = "⠋ tools (0)"
         self._spin_frame: int = 0
         self._spin_timer: Any = None
+        # When a dedicated `ThinkingGroup` sits above this window, the tools
+        # pane shows only tool calls and never duplicates the reasoning trace.
+        self._paired_thinking = bool(paired_thinking)
+        if self._paired_thinking:
+            # A paired pane must start folded so an empty turn shows nothing
+            # expandable until a real tool call arrives.
+            collapsed = True
         super().__init__(
             self._body,
             title="⠋ tools (0)",
@@ -880,6 +1088,32 @@ class ToolActivityGroup(Collapsible):
             if self._status == "RUNNING"
             else _status_icon(self._status)
         )
+        if self._paired_thinking:
+            if self._tools:
+                if self._status == "RUNNING":
+                    title = (
+                        f"{icon} Tool calls ({len(self._tools)}) · "
+                        f"{_clip_line(self._tools[-1], 48)}"
+                    )
+                else:
+                    plural = "s" if len(self._tools) != 1 else ""
+                    title = f"{icon} {len(self._tools)} tool call{plural}"
+                    if self._elapsed_ms:
+                        title += f" · {format_duration(self._elapsed_ms)}"
+            elif self._thinking_chars:
+                # The reasoning pane above owns the visible thinking text.
+                title = f"{icon} thinking"
+            else:
+                title = (
+                    f"{icon} tools (0)"
+                    if self._status == "RUNNING"
+                    else f"{icon} no tool calls"
+                )
+            if title != self._last_title:
+                self.title = title
+                self._last_title = title
+            return
+
         size_tag = (
             f" ({format_tokens(self._thinking_chars)}c)"
             if self._thinking_chars >= 1000
@@ -927,8 +1161,13 @@ class ToolActivityGroup(Collapsible):
         self._tools_dirty = False
 
         lines: list[str] = []
-        thinking = self._thinking_text.strip()
-        if thinking:
+        # A paired `ThinkingGroup` above this pane renders the trace, so the
+        # tools pane keeps only numbered calls as soon as a tool exists.
+        show_thinking = bool(self._thinking_text.strip()) and not (
+            self._paired_thinking and self._tools
+        )
+        if show_thinking:
+            thinking = self._thinking_text.strip()
             if self._status != "RUNNING":
                 cap = 16_000
             elif self._verbosity >= 2:
@@ -963,6 +1202,10 @@ class ToolActivityGroup(Collapsible):
         self._tools.append(" ".join((summary or "").split()) or "tool")
         self._tools_dirty = True
         self._cancel_timer()
+        if self._paired_thinking:
+            self.display = True
+            if self._verbosity >= 1:
+                self.collapsed = False
         self._refresh_body()
         self._refresh_title()
 
@@ -972,6 +1215,14 @@ class ToolActivityGroup(Collapsible):
         self._thinking_parts.append(chunk)
         self._thinking_chars += len(chunk)
         self._thinking_dirty = True
+        if self._paired_thinking and not self._tools:
+            # Keep the body/title state in sync for the verbosity retention
+            # contract, but hide the pane: `ThinkingGroup` shows the trace.
+            self._thinking_text += "".join(self._thinking_parts)
+            self._thinking_parts.clear()
+            if self._verbosity >= 1:
+                self.collapsed = False
+            self.display = False
         self._refresh_title()
         if self.is_mounted and self._refresh_timer is None:
             self._refresh_timer = self.set_timer(0.10, self._on_refresh_timer)
@@ -986,6 +1237,10 @@ class ToolActivityGroup(Collapsible):
         self._cancel_timer()
         self._stop_spinner()
         self._refresh()
+        if self._paired_thinking and self._thinking_chars > 0 and not self._tools:
+            # The reasoning pane above already shows this turn's thought
+            # window, so the empty tools pane must not add a second one.
+            self.display = False
 
     def set_verbosity(self, level: int) -> None:
         self._verbosity = max(0, min(2, int(level)))
@@ -1067,7 +1322,13 @@ class AssistantMessageCard(Vertical):
     }
     """
 
-    def __init__(self, text: str = "", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        show_thinking_dots: bool = True,
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("classes", "assistant-card")
         super().__init__(**kwargs)
         self.raw_text: str = text
@@ -1076,6 +1337,7 @@ class AssistantMessageCard(Vertical):
         self.model: str = ""
         self.quota_tier: str = ""
         self.error: str = ""
+        self._show_thinking_dots = bool(show_thinking_dots)
         self._rendered_text: str = ""
         self._rendered_len: int = 0
         self._receipt_text: str = ""
@@ -1083,9 +1345,16 @@ class AssistantMessageCard(Vertical):
         self._last_think_label: str = "thinking"
 
     def compose(self) -> ComposeResult:
+        # The dedicated ThinkingGroup / ToolActivityGroup above already shows
+        # live activity, so app-mounted cards suppress their own dots while a
+        # standalone card (unit tests) keeps them by default.
         yield ThinkingDots(
             label="thinking",
-            active=(self.status == "RUNNING" and not self.raw_text),
+            active=(
+                self._show_thinking_dots
+                and self.status == "RUNNING"
+                and not self.raw_text
+            ),
             classes="assistant-thinking",
         )
         yield Markdown("", classes="assistant-body")
@@ -1894,11 +2163,7 @@ class ComposerBox(Vertical):
         elapsed = max(0.0, time.monotonic() - self._run_started)
         label = self._run_label or "running"
         spin = _SPINNER_FRAMES[self._spin_frame % len(_SPINNER_FRAMES)]
-        dots = _DOT_FRAMES[self._spin_frame % len(_DOT_FRAMES)]
-        return (
-            f"[#38bdf8]{spin}[/] [bold]{escape(label)}[/] {dots} "
-            f"[dim]{elapsed:0.1f}s[/]"
-        )
+        return f"[#38bdf8]{spin}[/] [bold]{escape(label)}[/] [dim]{elapsed:0.1f}s[/]"
 
     def _sync_meta(self) -> None:
         if not self.is_mounted:

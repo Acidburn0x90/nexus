@@ -82,6 +82,15 @@ Screen {
     padding: 0 1;
 }
 
+.thinking-group {
+    height: auto;
+    background: $surface;
+    border-top: none;
+    border-left: solid $accent;
+    margin: 0 0 0 1;
+    padding: 0 1;
+}
+
 .assistant-card {
     height: auto;
     padding: 0 1 1 1;
@@ -211,6 +220,28 @@ ModalScreen {
     padding: 1 2;
 }
 
+/* Help dialog: wider panel, one-cell scrollbar, and nowrap rows so the
+   two-column keymap never wraps at 80x24 or 120x40. */
+.help-dialog {
+    width: 88;
+    max-width: 96%;
+    height: 86%;
+    padding: 0 1;
+}
+
+.help-dialog #help-scroll {
+    height: 1fr;
+    scrollbar-size: 1 1;
+}
+
+.help-dialog #help-body {
+    height: auto;
+    width: auto;
+    text-wrap: nowrap;
+    overflow-x: hidden;
+    padding: 0;
+}
+
 /* Gemini WebUI single-prompt reading layout */
 Screen.ui-webui #tab-bar,
 Screen.ui-webui #sidebar,
@@ -267,6 +298,7 @@ Screen.ui-webui #home-hero {
 
 Screen.ui-webui .user-card,
 Screen.ui-webui .tool-group,
+Screen.ui-webui .thinking-group,
 Screen.ui-webui .assistant-card,
 Screen.ui-webui .council-grid,
 Screen.ui-webui .system-note {
@@ -281,6 +313,11 @@ Screen.ui-webui .user-card {
 }
 
 Screen.ui-webui .tool-group {
+    margin: 0 0 1 0;
+}
+
+Screen.ui-webui .thinking-group {
+    width: 1fr;
     margin: 0 0 1 0;
 }
 

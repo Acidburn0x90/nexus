@@ -635,7 +635,7 @@ class HelpModal(ModalScreen[None]):
         ("Ctrl+L", "Session picker"),
         ("Ctrl+T", "Theme picker"),
         ("Ctrl+G", "Toggle WebUI / CLI"),
-        ("Ctrl+Y", "Toggle Plan (read-only) / Build mode"),
+        ("Ctrl+Y", "Plan / Build mode"),
         ("Ctrl+O", "Thinking / tools"),
         ("Ctrl+Tab", "Next session"),
         ("Ctrl+Shift+Tab", "Previous session"),
@@ -693,9 +693,10 @@ class HelpModal(ModalScreen[None]):
 
     DEFAULT_CSS = """
     HelpModal .help-dialog {
-        width: 80;
-        max-width: 94%;
-        height: 84%;
+        width: 88;
+        max-width: 96%;
+        height: 86%;
+        padding: 0 1;
     }
     HelpModal #help-scroll {
         height: 1fr;
@@ -703,7 +704,9 @@ class HelpModal(ModalScreen[None]):
     }
     HelpModal #help-body {
         height: auto;
-        width: 1fr;
+        width: auto;
+        text-wrap: nowrap;
+        overflow-x: hidden;
         padding: 0;
     }
     HelpModal #help-close {
@@ -724,27 +727,55 @@ class HelpModal(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-dialog help-dialog"):
             with VerticalScroll(id="help-scroll"):
-                yield Static(self._reference(), id="help-body")
+                yield Static(self._reference(self._term_width()), id="help-body")
             yield Button("close", id="help-close")
 
-    def _reference(self) -> str:
-        rows = [f"{'KEYBOARD':<36}│{'COMMANDS':<32}"]
-        rows.append(f"{'─' * 36}┼{'─' * 32}")
+    def _term_width(self) -> int:
+        try:
+            width = int(self.app.size.width or 0)
+        except Exception:  # pragma: no cover - screen detached during teardown
+            width = 0
+        return width or 88
+
+    def on_mount(self) -> None:
+        self._sync_reference()
+
+    def on_resize(self) -> None:
+        self._sync_reference()
+
+    def _sync_reference(self) -> None:
+        try:
+            body = self.query_one("#help-body", Static)
+        except NoMatches:
+            return
+        body.update(self._reference(self._term_width()))
+
+    def _reference(self, term_width: int = 88) -> str:
+        dialog_w = min(88, max(64, int(term_width * 0.96)))
+        # border 2 + padding 2 + scrollbar 1
+        panel_w = max(58, dialog_w - 5)
+        # `render_panel` wraps every row in "│ " + " │".
+        inner = panel_w - 4
+        left_w = (inner - 1) // 2 + 2
+        right_w = inner - 1 - left_w
+
+        rows = [f"{'KEYBOARD':<{left_w}}│{'COMMANDS':<{right_w}}"]
+        rows.append(f"{'─' * left_w}┼{'─' * right_w}")
         for index in range(max(len(self.SHORTCUTS), len(self.COMMANDS))):
             left = ""
             if index < len(self.SHORTCUTS):
                 key, desc = self.SHORTCUTS[index]
-                left = f"{key:<14}{_clip(desc, 21)}"
+                left = f"{key:<14}{_clip(desc, max(8, left_w - 14))}"
             right = ""
             if index < len(self.COMMANDS):
                 command, desc = self.COMMANDS[index]
-                right = f"{command:<14}{_clip(desc, 17)}"
-            rows.append(f"{left:<36}│{right:<32}")
+                right = f"{command:<11}{_clip(desc, max(8, right_w - 11))}"
+            rows.append(f"{left[:left_w]:<{left_w}}│{right[:right_w]:<{right_w}}")
         panel = render_panel(
             rows,
             title="[4:help] NEXUS KEYMAP & SLASH COMMANDS",
             footer="Esc/q/Enter close",
-            width=74,
+            width=panel_w,
         )
         return escape(panel)
 

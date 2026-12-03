@@ -1060,6 +1060,135 @@ def _agy_stream_text(obj: dict) -> str:
     return ""
 
 
+def _format_opencode_tool_step(part: dict, workdir: Path) -> tuple[str, str, Optional[str], str]:
+    """Return `(tool_name, summary, call_id, status)` for one OpenCode tool event.
+
+    The summary is high-signal (paths, line windows, commands, exits) so a live
+    tool feed reads like the agent's own action log instead of a bare title.
+    """
+    tname = str(part.get("tool") or part.get("name") or "tool")
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    call_id = part.get("callID") or part.get("id")
+    call_id = str(call_id) if call_id else None
+    status = str(state.get("status") or part.get("status") or "").lower()
+    inp = (
+        state.get("input")
+        if isinstance(state.get("input"), dict)
+        else part.get("input")
+        if isinstance(part.get("input"), dict)
+        else part.get("args")
+        if isinstance(part.get("args"), dict)
+        else {}
+    )
+    meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+
+    def _short_path(raw: object) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        shown = text
+        try:
+            candidate = Path(text).expanduser()
+            if not candidate.is_absolute():
+                candidate = workdir / candidate
+            resolved = candidate.resolve()
+            try:
+                shown = str(resolved.relative_to(workdir.resolve()))
+            except ValueError:
+                shown = str(resolved)
+        except (OSError, ValueError):
+            shown = text
+        return shown if len(shown) <= 64 else "…" + shown[-63:]
+
+    def _first(*keys: str) -> object:
+        for key in keys:
+            value = inp.get(key)
+            if value is not None and value != "":
+                return value
+        return None
+
+    summary: Optional[str] = None
+    if tname in ("read", "read_file"):
+        path = _short_path(_first("filePath", "path", "file"))
+        if path:
+            summary = f"read  {path}"
+            offset = _first("offset", "start_line")
+            if offset is not None:
+                try:
+                    start = int(offset)
+                except (TypeError, ValueError):
+                    start = 0
+                limit = _first("limit")
+                end_raw = _first("end_line")
+                try:
+                    if limit is not None:
+                        end = start + int(limit)
+                    elif end_raw is not None:
+                        end = int(end_raw)
+                    else:
+                        end = start
+                    summary += f"  (L{start}-{end})"
+                except (TypeError, ValueError):
+                    pass
+    elif tname in ("edit", "write", "patch", "multiedit"):
+        path = _short_path(_first("filePath", "path", "file"))
+        base = f"{tname}  {path}" if path else tname
+        old_text = _first("oldString", "old_string")
+        new_text = _first("newString", "new_string")
+        content = _first("content")
+        if old_text is not None or new_text is not None:
+            added = len(str(new_text or "").splitlines())
+            removed = len(str(old_text or "").splitlines())
+            summary = f"{base} (+{added}/-{removed} lines)"
+        elif content is not None:
+            summary = f"{base} ({len(str(content).splitlines())} lines)"
+        elif path:
+            summary = base
+    elif tname in ("bash", "shell", "run_command"):
+        cmd = str(_first("command", "cmd") or "")
+        if cmd:
+            summary = f"{tname}  $ {cmd[:110]}"
+            description = _first("description")
+            if description and len(str(description)) <= 45:
+                summary += f" — {str(description)[:45]}"
+            exit_code = meta.get("exit")
+            if exit_code is None:
+                exit_code = meta.get("exitCode")
+            if exit_code is not None:
+                summary += f" [exit {exit_code}]"
+    elif tname in ("grep", "glob", "list", "list_dir"):
+        pattern = _first("pattern", "query")
+        path = _first("path")
+        if pattern is None:
+            pattern, path = path, None
+        if pattern is not None:
+            summary = f"{tname}  {str(pattern)[:60]}"
+            if path is not None:
+                summary += f" in {_short_path(path)}"
+    elif tname in ("skill", "load_skill", "task"):
+        descriptor = _first("name", "description", "prompt") or state.get("title")
+        if descriptor:
+            summary = f"{tname}  {str(descriptor)[:90]}"
+
+    if not summary:
+        title = str(state.get("title") or part.get("title") or "").strip()
+        if title and title != tname:
+            summary = f"{tname} · {title[:120]}"
+        elif inp:
+            preview = " ".join(f"{key}={value}" for key, value in inp.items())
+            summary = f"{tname} · {preview[:120]}"
+        else:
+            summary = tname
+    return tname, summary, call_id, status
+
+
+def _timeout_message(timeout_s: float, elapsed_ms: int) -> str:
+    """Name the real wall-clock duration when an actively working run overran its idle limit."""
+    if elapsed_ms >= int(timeout_s * 1500):
+        return f"Timed out after {elapsed_ms // 1000}s (idle limit {timeout_s:.0f}s)"
+    return f"Timed out after {timeout_s:.0f}s"
+
+
 def execute_route(
     trace_id: str,
     route_key: str,
@@ -1612,6 +1741,7 @@ def execute_route(
                 acc_text = ""
                 saw_tool = False
                 stream_session = ""
+                seen_calls: dict[str, str] = {}
 
                 def _on_line(line: str) -> None:
                     nonlocal tool_count, stream_session, acc_text, saw_tool
@@ -1648,10 +1778,35 @@ def execute_route(
                                 on_stream("thinking", str(txt))
                         return
                     if ptype == "tool" or ev_type in ("tool", "tool_use"):
-                        tname = part.get("tool") or part.get("name") or "tool"
-                        state = part.get("state") if isinstance(part.get("state"), dict) else {}
-                        title = state.get("title") or part.get("title") or ""
-                        summary = f"{tname} · {str(title)[:120]}" if title else str(tname)
+                        tname, summary, call_id, tstatus = _format_opencode_tool_step(part, workdir)
+                        if tstatus == "pending":
+                            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                            pending_input = (
+                                state.get("input")
+                                or part.get("input")
+                                or part.get("args")
+                            )
+                            if not isinstance(pending_input, dict) or not pending_input:
+                                # Wait for the running/completed event that carries real inputs.
+                                return
+                        if call_id and call_id in seen_calls:
+                            if seen_calls[call_id] == summary:
+                                return
+                            # A richer update (exit code, error) for a call already counted:
+                            # refresh the summary without double-incrementing tool_count.
+                            seen_calls[call_id] = summary
+                            saw_tool = True
+                            think_printer.flush()
+                            if on_stream is not None:
+                                on_stream("tool", summary)
+                            if emit_stderr and _status_enabled(verbosity):
+                                print(
+                                    status_line("step", f"{_route_label(route_key)} · tool {tool_count}: {summary}", color=enabled),
+                                    file=sys.stderr,
+                                )
+                            return
+                        if call_id:
+                            seen_calls[call_id] = summary
                         saw_tool = True
                         tool_count += 1
                         think_printer.flush()
@@ -1681,11 +1836,12 @@ def execute_route(
 
                 sub_kwargs: dict[str, Any] = {}
                 if timeout_s >= 60.0:
-                    # A long tool-calling turn keeps making progress after the
-                    # nominal timeout; allow one idle window per fresh output
-                    # line, bounded by a hard cap so a hung child still dies.
-                    sub_kwargs["activity_extend_s"] = 60.0
-                    sub_kwargs["max_timeout_s"] = min(max(timeout_s * 2.5, timeout_s), 900.0)
+                    # A long multi-phase agent keeps making progress after the
+                    # nominal timeout: allow one idle window per fresh output
+                    # line, bounded by a 1-hour hard ceiling so a hung child
+                    # still dies after the idle timeout.
+                    sub_kwargs["activity_extend_s"] = max(180.0, timeout_s)
+                    sub_kwargs["max_timeout_s"] = max(timeout_s * 30.0, 3600.0)
                 if explicit_workdir is not None and workdir.is_dir():
                     sub_kwargs["cwd"] = workdir
                 try:
@@ -1738,7 +1894,7 @@ def execute_route(
 
                 saw_text = bool(acc_text.strip() or stream.has_text)
                 if timed_out:
-                    err_msg = f"Timed out after {timeout_s:.0f}s"
+                    err_msg = _timeout_message(timeout_s, elapsed_ms)
                     _emit(
                         trace_id,
                         span_id,
@@ -1944,7 +2100,11 @@ def execute_route(
                 saw_tool_after_call = False
                 a_t0 = time.monotonic()
                 deadline = a_t0 + max(0.1, a_timeout_s)
-                hard_deadline = a_t0 + max(0.1, a_timeout_s) * 2.0
+                hard_deadline = a_t0 + (
+                    max(a_timeout_s * 20.0, 3600.0)
+                    if a_timeout_s >= 60.0
+                    else max(0.1, a_timeout_s) * 2.0
+                )
                 tools_disabled = False
 
                 for _round in range(max(1, int(max_tool_rounds))):
@@ -2143,7 +2303,8 @@ def execute_route(
                         messages.append(tool_msg)
                     saw_tool_after_call = True
                     deadline = min(
-                        hard_deadline, max(deadline, time.monotonic() + 30.0)
+                        hard_deadline,
+                        max(deadline, time.monotonic() + (90.0 if a_timeout_s >= 60.0 else 30.0)),
                     )
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -2160,7 +2321,7 @@ def execute_route(
                         saw_first_byte,
                     )
                 if timed_out:
-                    err_msg = f"Timed out after {a_timeout_s:.0f}s"
+                    err_msg = _timeout_message(a_timeout_s, elapsed_ms)
                     _HEALTH_TRACKER.record_failure(
                         endpoint=a_endpoint, route_key=attempt_route, model=a_model, kind="transient"
                     )
@@ -2402,7 +2563,11 @@ def execute_route(
                 )
 
             status = "TIMEOUT" if timed_out else ("DONE" if rc == 0 else "FAIL")
-            err_msg = f"Timed out after {timeout_s:.0f}s" if timed_out else (_humanize_error(err_raw, 240) if rc != 0 else "")
+            err_msg = (
+                _timeout_message(timeout_s, elapsed_ms)
+                if timed_out
+                else (_humanize_error(err_raw, 240) if rc != 0 else "")
+            )
             _emit(
                 trace_id,
                 span_id,

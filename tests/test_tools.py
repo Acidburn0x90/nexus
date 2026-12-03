@@ -644,3 +644,145 @@ def test_resolve_workspace_path_guards(ws: Path) -> None:
     resolved, error = _resolve_workspace_path(ws, "new/file.txt", allow_missing=True)
     assert error is None
     assert resolved == (ws / "new" / "file.txt").resolve()
+
+
+# ---------------------------------------------------------------------------
+# Rich tool-call summaries
+# ---------------------------------------------------------------------------
+
+
+def test_execute_tool_call_summaries_are_high_signal(ws: Path) -> None:
+    (ws / "big.txt").write_text("\n".join(f"row {i}" for i in range(1, 121)), encoding="utf-8")
+
+    _, read_summary = execute_tool_call(
+        {"name": "read_file", "arguments": {"path": "big.txt"}}, workspace=ws
+    )
+    assert read_summary == "read_file  big.txt (L1-120)"
+
+    _, write_summary = execute_tool_call(
+        {"name": "write_file", "arguments": {"path": "note.txt", "content": "a\nb\nc"}},
+        workspace=ws,
+    )
+    assert write_summary == "write_file  note.txt (3 lines, 5 B)"
+
+    (ws / "code.py").write_text("foo\nfoo\n", encoding="utf-8")
+    _, edit_summary = execute_tool_call(
+        {
+            "name": "edit_file",
+            "arguments": {"path": "code.py", "search": "foo", "replace": "bar"},
+        },
+        workspace=ws,
+    )
+    assert edit_summary == "edit_file  code.py (+1/-1, 2x)"
+
+    _, run_summary = execute_tool_call(
+        {"name": "run_command", "arguments": {"command": "echo hi"}}, workspace=ws
+    )
+    assert run_summary == "run_command  $ echo hi -> exit 0"
+
+    (ws / "src").mkdir()
+    (ws / "src" / "app.py").write_text("NEEDLE one\n", encoding="utf-8")
+    _, grep_summary = execute_tool_call(
+        {"name": "grep_search", "arguments": {"pattern": "NEEDLE", "path": "src"}},
+        workspace=ws,
+    )
+    assert grep_summary == "grep_search  /NEEDLE/ -> 1 matches"
+
+    _, glob_summary = execute_tool_call(
+        {"name": "glob_files", "arguments": {"pattern": "*.py"}}, workspace=ws
+    )
+    assert glob_summary == "glob_files  *.py -> 2 files"
+
+
+def test_format_opencode_tool_step_read_edit_bash(tmp_path: Path) -> None:
+    from nexus.backends import _format_opencode_tool_step
+
+    read_part = {
+        "tool": "read",
+        "callID": "c_read",
+        "state": {
+            "status": "running",
+            "input": {"filePath": "src/app.py", "offset": 10, "limit": 20},
+        },
+    }
+    tname, summary, call_id, status = _format_opencode_tool_step(read_part, tmp_path)
+    assert (tname, call_id, status) == ("read", "c_read", "running")
+    assert summary == "read  src/app.py  (L10-30)"
+
+    edit_part = {
+        "tool": "edit",
+        "state": {
+            "status": "completed",
+            "input": {"filePath": "app.py", "oldString": "a\nb", "newString": "a\nb\nc"},
+        },
+    }
+    _, edit_summary, _, _ = _format_opencode_tool_step(edit_part, tmp_path)
+    assert edit_summary == "edit  app.py (+3/-2 lines)"
+
+    bash_part = {
+        "tool": "bash",
+        "state": {
+            "status": "completed",
+            "input": {"command": "pytest -q"},
+            "metadata": {"exit": 0},
+        },
+    }
+    _, bash_summary, _, _ = _format_opencode_tool_step(bash_part, tmp_path)
+    assert bash_summary == "bash  $ pytest -q [exit 0]"
+
+
+def test_opencode_call_id_deduplicates_and_enriches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nexus.backends as backends
+    from nexus.events import read_events
+
+    monkeypatch.setattr(backends.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _tool_line(*, status: str, exit_code: int | None = None) -> str:
+        state: dict = {"status": status, "input": {"command": "pytest -q"}}
+        if exit_code is not None:
+            state["metadata"] = {"exit": exit_code}
+        return json.dumps(
+            {
+                "type": "tool",
+                "part": {"type": "tool", "tool": "bash", "callID": "call_1", "state": state},
+            }
+        )
+
+    lines = [
+        _tool_line(status="running"),
+        _tool_line(status="running"),
+        _tool_line(status="completed", exit_code=0),
+    ]
+
+    def _fake_run(argv, timeout_s, on_stdout_line=None, **_kwargs):
+        for line in lines:
+            if on_stdout_line is not None:
+                on_stdout_line(line)
+        return 0, "\n".join(lines) + "\n", "", False
+
+    monkeypatch.setattr(backends, "_run_subprocess_bounded", _fake_run)
+
+    streamed: list[str] = []
+    bus = tmp_path / "events.jsonl"
+    res = backends.execute_route(
+        "tr_dedup01",
+        "code",
+        {"backend": "opencode", "model": "opencode/mock-free", "quota_tier": "FREE", "timeout_s": 5},
+        "hi",
+        events_path=bus,
+        inject_square=False,
+        emit_stderr=False,
+        on_stream=lambda kind, payload: streamed.append(payload) if kind == "tool" else None,
+    )
+
+    assert res.status == "DONE"
+    assert streamed == ["bash  $ pytest -q", "bash  $ pytest -q [exit 0]"]
+    emitted = read_events(path=bus, trace_id="tr_dedup01")
+    running_tool_steps = [
+        e
+        for e in emitted
+        if e.get("status") == "RUNNING" and str(e.get("step", "")).startswith("tool:")
+    ]
+    assert len(running_tool_steps) == 1

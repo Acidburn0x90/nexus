@@ -490,6 +490,23 @@ def test_route_accuracy_from_keywords(prompt: str, expected: str) -> None:
     assert key == expected
 
 
+def test_spec_read_plus_test_fix_routes_to_code_not_context() -> None:
+    """Reading a spec inside a coding task is implementation work, not long-context synthesis."""
+    data = load_routes(DEFAULT_ROUTES_PATH)
+    prompt = (
+        "Load the neoforge-hexagonal skill and read SPEC.md and tasks/todo.md. "
+        "Fix the 11 failing tests in VoxelWorldAdapterTest first"
+    )
+    key, _, _ = resolve_route(prompt, routes_data=data)
+    assert key == "code"
+
+
+def test_long_document_transcript_still_routes_to_context() -> None:
+    data = load_routes(DEFAULT_ROUTES_PATH)
+    key, _, _ = resolve_route("summarize this long document transcript", routes_data=data)
+    assert key == "context"
+
+
 def test_local_ollama_and_premium_are_explicit_only() -> None:
     """Sensitive routes require an explicit prefix, never a keyword match."""
     for prompt, unexpected in (
