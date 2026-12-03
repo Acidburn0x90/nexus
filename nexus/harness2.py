@@ -559,6 +559,8 @@ def _call_role(
     route: str,
     prompt: str,
     overlay_dir: Optional[Path],
+    *,
+    workspace: Optional[Path] = None,
 ) -> dict:
     """Run one delegated span via the injected runner or the live backend.
 
@@ -634,8 +636,14 @@ def _call_role(
         tempfile.TemporaryDirectory(prefix="nexus-h2-opt-") if is_meta_role else None
     )
     try:
-        if opt_dir_ctx is not None and "workdir" in params:
-            kwargs["workdir"] = Path(opt_dir_ctx.name)
+        if opt_dir_ctx is not None:
+            cfg_copy["workdir"] = opt_dir_ctx.name
+            if "workdir" in params:
+                kwargs["workdir"] = Path(opt_dir_ctx.name)
+        elif workspace is not None:
+            cfg_copy["workdir"] = str(workspace)
+            if "workdir" in params:
+                kwargs["workdir"] = Path(workspace)
         try:
             res = execute_route(_new_trace_id(), route, cfg_copy, effective_prompt, **kwargs)
         except TypeError:
@@ -918,7 +926,9 @@ def _probe_candidate(
                 status="SKIPPED",
                 error="rollout/token budget exhausted",
             )
-        run = _call_role(runner_fn, "task", task_route, task, overlay)
+        run = _call_role(
+            runner_fn, "task", task_route, task, overlay, workspace=workspace
+        )
         _record_rollout(ledger, label, run)
         pr = ProbeResult(
             label=label,
@@ -1153,7 +1163,9 @@ def run_h2_task(
     task_text = str(task)
 
     # -- Step 1: reference rollout on the clean base harness -----------------
-    ref_run = _call_role(runner_fn, "task", task_route, task_text, None)
+    ref_run = _call_role(
+        runner_fn, "task", task_route, task_text, None, workspace=workspace_path
+    )
     _record_rollout(ledger, "reference", ref_run)
     reference = ProbeResult(
         label="reference",

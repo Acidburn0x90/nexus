@@ -555,13 +555,27 @@ def compose_harness_context(
     if plan_mode:
         parts.append("Plan mode: inspect and propose only; no writes or mutating commands.")
 
+    memory_body = tree.memory
+    if _MEMORY_APPEND_HEADER in memory_body:
+        base_mem, proj_mem = memory_body.split(_MEMORY_APPEND_HEADER, 1)
+        base_budget = 450 if include_workspace_context else 250
+        proj_budget = 800 if include_workspace_context else 300
+        clipped_base = _clip(base_mem, base_budget)
+        clipped_proj = _clip(proj_mem, proj_budget)
+        memory_text = (
+            f"{clipped_base}\n\n{_MEMORY_APPEND_HEADER}\n{clipped_proj}".strip()
+            if clipped_proj
+            else clipped_base
+        )
+    else:
+        memory_text = _clip(memory_body, _DOC_BUDGETS["memory"])
+
     docs = (
-        ("Guardrails", tree.guardrails, _DOC_BUDGETS["guardrails"]),
-        ("Tools", tree.tool_guidance, _DOC_BUDGETS["tool_guidance"]),
-        ("Memory", tree.memory, _DOC_BUDGETS["memory"]),
+        ("Guardrails", _clip(tree.guardrails, _DOC_BUDGETS["guardrails"])),
+        ("Tools", _clip(tree.tool_guidance, _DOC_BUDGETS["tool_guidance"])),
+        ("Memory", memory_text),
     )
-    for heading, body, budget in docs:
-        body = _clip(body, budget)
+    for heading, body in docs:
         if body:
             parts.append(f"## {heading}\n{body}")
 

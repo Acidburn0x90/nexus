@@ -980,3 +980,48 @@ def test_call_role_isolates_proposer_and_composer_from_workspace(monkeypatch: py
         assert not call["workdir"].exists(), "temp scratch dir must be cleaned up after meta call"
         assert "Do NOT invoke any tools" in call["prompt"]
 
+
+def test_call_role_forwards_workspace_for_task_rollouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict] = []
+
+    class _FakeRes:
+        output = "ok"
+        status = "DONE"
+        tokens_in = 5
+        tokens_out = 3
+        elapsed_ms = 7
+        tool_calls = 0
+        thinking = ""
+        error = ""
+
+    def fake_execute_route(
+        trace_id: str,
+        route_key: str,
+        route_cfg: dict,
+        prompt: str,
+        *,
+        workdir: Path | None = None,
+        harness_overlay: Path | None = None,
+        use_harness_context: bool = False,
+    ) -> _FakeRes:
+        seen.append({"cfg_workdir": route_cfg.get("workdir"), "workdir": workdir})
+        return _FakeRes()
+
+    import nexus.backends as _backends
+    import nexus.harness2 as _harness2
+    import nexus.router as _router
+
+    monkeypatch.setattr(_backends, "execute_route", fake_execute_route)
+    monkeypatch.setattr(
+        _router,
+        "load_routes",
+        lambda: {"routes": {"code": {"backend": "opencode", "model": "m"}}},
+    )
+
+    out = _harness2._call_role(None, "task", "code", "do work", None, workspace=tmp_path)
+    assert out["status"] == "DONE"
+    assert seen == [{"cfg_workdir": str(tmp_path), "workdir": tmp_path}]
+
+

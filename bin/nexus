@@ -614,14 +614,22 @@ def cmd_h2(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     if envelope:
+        ok_flag = bool(result.get("ok"))
+        receipt_status = str((result.get("assay_receipt") or {}).get("status") or "FAIL")
+        err_msg = None
+        if not ok_flag:
+            err_msg = (
+                "; ".join(result.get("config_errors") or [])
+                or f"assay status: {receipt_status}"
+            )
         _print_envelope(
             "h2.run",
-            ok=bool(result.get("ok")),
-            data=result if result.get("ok") else None,
-            error_code="h2_failed" if not result.get("ok") else None,
-            error_message="; ".join(result.get("config_errors") or []) or None,
+            ok=ok_flag,
+            data=result,
+            error_code="h2_failed" if not ok_flag else None,
+            error_message=err_msg,
         )
-        return EXIT_OK if result.get("ok") else 1
+        return EXIT_OK if ok_flag else 1
     width = max(72, min(116, shutil.get_terminal_size(fallback=(96, 30)).columns))
     print(render_h2_summary(result, width=width), file=sys.stderr)
     if result.get("final_output"):

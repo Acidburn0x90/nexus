@@ -867,6 +867,7 @@ def _run_subprocess_bounded(
     *,
     activity_extend_s: float = 0.0,
     max_timeout_s: Optional[float] = None,
+    cwd: Optional[Path] = None,
 ) -> tuple[int, str, str, bool]:
     """Run a subprocess in its own process group with a wall-clock timeout that actually fires.
 
@@ -887,6 +888,7 @@ def _run_subprocess_bounded(
         text=True,
         errors="replace",
         start_new_session=True,
+        cwd=str(cwd) if cwd is not None else None,
     )
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -1087,6 +1089,7 @@ def execute_route(
     handoff_context: str = "",
     profile: str = "",
     routes_path: Optional[Path] = None,
+    workdir: Optional[Path] = None,
     agent_mode: str = "build",
     harness_overlay: Optional[Path] = None,
     use_harness_context: bool = False,
@@ -1109,12 +1112,17 @@ def execute_route(
         agent_mode = normalize_agent_mode(agent_mode)
     except ValueError:
         agent_mode = "build"
-    workdir = Path(str(route_cfg.get("workdir") or os.getcwd())).expanduser()
+    explicit_workdir = workdir if workdir is not None else route_cfg.get("workdir")
+    workdir = Path(str(explicit_workdir or os.getcwd())).expanduser()
+    has_project_harness = (
+        (workdir / ".nexus").is_dir() and route_cfg.get("tools") is not False
+    )
 
     active_tree = None
     needs_harness = bool(
         use_harness_context
         or harness_overlay is not None
+        or has_project_harness
         or agent_mode == "plan"
         or (
             backend in ("openai-compat", "colibri", "ollama")
@@ -1128,13 +1136,15 @@ def execute_route(
             active_tree = None
 
     harness_context = ""
-    if active_tree is not None and (use_harness_context or harness_overlay is not None):
+    if active_tree is not None and (
+        use_harness_context or harness_overlay is not None or has_project_harness
+    ):
         try:
             harness_context = compose_harness_context(
                 active_tree,
                 agent_mode=agent_mode,
                 workspace=workdir,
-                include_workspace_context=use_harness_context,
+                include_workspace_context=bool(use_harness_context or has_project_harness),
             )
         except Exception:
             harness_context = ""
@@ -1299,9 +1309,25 @@ def execute_route(
     tool_count = 0
 
     def _finish(result: ExecutionResult) -> ExecutionResult:
-        """Stop the spinner, then print one receipt covering every outcome."""
+        """Stop the spinner, run Stop hooks best-effort, then print one receipt."""
         stop_spinner_once()
         think_printer.flush()
+        if active_tree is not None and getattr(active_tree, "hooks", None):
+            stop_hooks = active_tree.hooks.get("Stop") or []
+            if stop_hooks:
+                try:
+                    run_hooks(
+                        active_tree,
+                        "Stop",
+                        {
+                            "route": route_key,
+                            "status": result.status,
+                            "agent_mode": agent_mode,
+                        },
+                        workspace=workdir,
+                    )
+                except Exception:
+                    pass
         if not emit_stderr:
             return result
         kind = {
@@ -1581,14 +1607,27 @@ def execute_route(
                     # line, bounded by a hard cap so a hung child still dies.
                     sub_kwargs["activity_extend_s"] = 60.0
                     sub_kwargs["max_timeout_s"] = min(max(timeout_s * 2.5, timeout_s), 900.0)
-                if cancel_event is None:
-                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
-                        argv, timeout_s, _on_line, **sub_kwargs
-                    )
-                else:
-                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
-                        argv, timeout_s, _on_line, cancel_event=cancel_event, **sub_kwargs
-                    )
+                if explicit_workdir is not None and workdir.is_dir():
+                    sub_kwargs["cwd"] = workdir
+                try:
+                    if cancel_event is None:
+                        rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                            argv, timeout_s, _on_line, **sub_kwargs
+                        )
+                    else:
+                        rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                            argv, timeout_s, _on_line, cancel_event=cancel_event, **sub_kwargs
+                        )
+                except TypeError:
+                    sub_kwargs.pop("cwd", None)
+                    if cancel_event is None:
+                        rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                            argv, timeout_s, _on_line, **sub_kwargs
+                        )
+                    else:
+                        rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                            argv, timeout_s, _on_line, cancel_event=cancel_event, **sub_kwargs
+                        )
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 stream = _parse_opencode_json_stream(out_raw)
                 out_text, tok_in, tok_out, tok_cached, last_step = (
@@ -2239,12 +2278,28 @@ def execute_route(
                         if on_stream is not None:
                             on_stream("text", str(txt))
 
-            if cancel_event is None:
-                rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(argv, timeout_s, _on_agy_line)
-            else:
-                rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
-                    argv, timeout_s, _on_agy_line, cancel_event=cancel_event
-                )
+            agy_kwargs: dict[str, Any] = {}
+            if explicit_workdir is not None and workdir.is_dir():
+                agy_kwargs["cwd"] = workdir
+            try:
+                if cancel_event is None:
+                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                        argv, timeout_s, _on_agy_line, **agy_kwargs
+                    )
+                else:
+                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                        argv, timeout_s, _on_agy_line, cancel_event=cancel_event, **agy_kwargs
+                    )
+            except TypeError:
+                agy_kwargs.pop("cwd", None)
+                if cancel_event is None:
+                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                        argv, timeout_s, _on_agy_line, **agy_kwargs
+                    )
+                else:
+                    rc, out_raw, err_raw, timed_out = _run_subprocess_bounded(
+                        argv, timeout_s, _on_agy_line, cancel_event=cancel_event, **agy_kwargs
+                    )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             out_text = out_raw.strip()
             tok_in = max(1, len(prompt) // 4)

@@ -386,3 +386,72 @@ def test_harness_overlay_guardrails_reach_opencode_prompt(monkeypatch, tmp_path:
     sent_prompt = captured_argv[0][-1]
     assert "CUSTOM GUARDRAIL XYZ" in sent_prompt
     assert "Respect the guardrails" in sent_prompt
+
+
+def test_execute_route_workdir_auto_loads_project_harness_and_runs_stop_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dot_nexus = tmp_path / ".nexus"
+    dot_nexus.mkdir()
+    (dot_nexus / "memory.md").write_text("PROJECT MEMORY SENTINEL 777\n", encoding="utf-8")
+    marker = tmp_path / "stop_hook_ran.txt"
+    (dot_nexus / "hooks.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "hooks": {
+                    "PreToolUse": [],
+                    "PostToolUse": [],
+                    "UserPromptSubmit": [],
+                    "Stop": [{"matcher": "*", "command": f"echo ran > {marker}"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_cwd: list[Path | None] = []
+    seen_prompt: list[str] = []
+
+    def _fake_subprocess(argv, timeout_s, on_stdout_line=None, **kwargs):
+        seen_cwd.append(kwargs.get("cwd"))
+        seen_prompt.append(argv[-1])
+        if on_stdout_line is not None:
+            on_stdout_line(json.dumps({"type": "text", "part": {"type": "text", "text": "done"}}))
+        return 0, "", "", False
+
+    monkeypatch.setattr(backends, "_run_subprocess_bounded", _fake_subprocess)
+    monkeypatch.setattr(backends.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    res = backends.execute_route(
+        "tr_proj",
+        "code",
+        {"backend": "opencode", "model": "opencode/mock-free", "quota_tier": "FREE", "timeout_s": 5},
+        "Check memory",
+        events_path=tmp_path / "events.jsonl",
+        inject_square=False,
+        emit_stderr=False,
+        workdir=tmp_path,
+    )
+    assert res.status == "DONE"
+    assert seen_cwd == [tmp_path]
+    assert "PROJECT MEMORY SENTINEL 777" in seen_prompt[0]
+    assert marker.is_file()
+
+
+def test_tools_locks_nexus_security_kernel_and_cli_shim_works(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nexus import cli, tools
+
+    (tmp_path / "nexus").mkdir()
+    for protected in ("nexus/tools.py", "nexus/evolve.py", "nexus/harness2.py"):
+        res = tools.tool_write_file(tmp_path, path=protected, content="# blocked")
+        assert res["ok"] is False
+
+    rc = cli.main(["harness", "status", "--envelope"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "nexus-cli/v1"
+    assert payload["ok"] is True
+

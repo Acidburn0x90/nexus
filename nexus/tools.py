@@ -66,8 +66,24 @@ _SECRET_SUFFIXES = (".pem", ".key")
 _SECRET_NAMES = frozenset({"id_rsa", "id_ed25519"})
 _SECRET_MARKERS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
 
-# Harness security files that an agent must never rewrite, even in build mode.
-_LOCKED_WRITE_FILES = frozenset({"config/sim_policy.json", "config/harness/hooks.json"})
+# Harness security kernel files that an agent must never rewrite, even in build mode.
+_LOCKED_WRITE_FILES = frozenset(
+    {
+        "config/sim_policy.json",
+        "config/harness/hooks.json",
+        "config/evals/routing_benchmark.json",
+        "config/evals/core_quality_benchmark.json",
+        "nexus/sim.py",
+        "nexus/evolve.py",
+        "nexus/drops.py",
+        "nexus/assay.py",
+        "nexus/errata.py",
+        "nexus/contract.py",
+        "nexus/harness.py",
+        "nexus/harness2.py",
+        "nexus/tools.py",
+    }
+)
 _LOCKED_WRITE_PREFIXES = ("config/policies/",)
 
 _PLAN_BLOCKED_COMMANDS = frozenset(
