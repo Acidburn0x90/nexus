@@ -118,7 +118,10 @@ def _session_from_dict(data: Any) -> Optional[TuiSession]:
         if key in _SESSION_FIELDS and key != "items"
     }
     if "premium_spans" not in values and "argon_spans" in data:
-        values["premium_spans"] = int(data.get("argon_spans") or 0)
+        try:
+            values["premium_spans"] = int(data.get("argon_spans") or 0)
+        except (TypeError, ValueError):
+            values["premium_spans"] = 0
     values["agent_mode"] = normalize_agent_mode(values.get("agent_mode"))
     raw_items = data.get("items")
     items = []
@@ -126,7 +129,7 @@ def _session_from_dict(data: Any) -> Optional[TuiSession]:
         items = [item for item in (_item_from_dict(entry) for entry in raw_items) if item is not None]
     try:
         return TuiSession(items=items, **values)
-    except TypeError:
+    except (TypeError, ValueError):
         return None
 
 

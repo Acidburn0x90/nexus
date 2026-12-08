@@ -155,9 +155,10 @@ def test_policy_file_matches_required_defaults():
     data = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
     assert data == {
         "editable_files": ["config/routes.json"],
-        "locked_files": list(IMMUTABLE_LOCKED),
+        "locked_files": list(evolve_mod.IMMUTABLE_LOCKED_FILES),
         "max_file_bytes": 524288,
     }
+    assert set(IMMUTABLE_LOCKED) <= set(data["locked_files"])
 
 
 def test_scope_policy_load_defaults():

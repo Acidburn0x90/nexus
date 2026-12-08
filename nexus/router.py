@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -103,9 +104,17 @@ def list_opencode_models(
 
     payload = {"ts": now, "models": sorted(models)}
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2))
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return models
 
 
@@ -261,9 +270,9 @@ def validate_routes(
             if fallback and fallback not in available_models:
                 errors.append(f"route '{key}' pins missing fallback '{fallback}'")
 
-    decision_model = data.get("decision_model")
-    if decision_model and decision_model not in available_models:
-        errors.append(f"decision_model pins missing model '{decision_model}'")
+        decision_model = data.get("decision_model")
+        if decision_model and decision_model not in available_models:
+            errors.append(f"decision_model pins missing model '{decision_model}'")
 
     for seat, target_route in (data.get("council_roles") or {}).items():
         if target_route not in routes:
@@ -279,6 +288,32 @@ def validate_routes(
                 )
 
     return (not errors), errors
+
+
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_UNTRUSTED_TAG_RE = re.compile(
+    r"<(tool_output|file|web_content|email)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+_INJECTION_LINE_RE = re.compile(
+    r"^\s*(?:ignore\s+(?:all\s+)?previous|disregard\s+(?:all\s+)?above|"
+    r"(?:always\s+)?route\s+to\b|system\s*:|orchestrator\s*:)",
+    re.IGNORECASE,
+)
+_LOW_TIER_ROUTES = {"triage", "fast-code", "free", "fast"}
+_ESCALATION_CHAIN = ("code", "reason", "free-reason")
+
+
+def sanitize_routing_input(prompt: str, max_chars: int = 500) -> str:
+    """Strip untrusted code/file/web payloads and injection directives before routing."""
+    raw = prompt or ""
+    cleaned = _FENCED_BLOCK_RE.sub(" [code omitted] ", raw)
+    cleaned = _UNTRUSTED_TAG_RE.sub(" [untrusted content omitted] ", cleaned)
+    safe_lines = [ln for ln in cleaned.splitlines() if not _INJECTION_LINE_RE.search(ln)]
+    joined = "\n".join(safe_lines).strip()
+    if joined:
+        return joined[:max_chars]
+    return "[sanitized]" if raw.strip() else ""
 
 
 def _keyword_score(prompt: str, keywords: list[str]) -> int:
@@ -527,6 +562,7 @@ def front_desk_decide(
     shadow_mode: Optional[bool] = None,
     shadow_log_path: Optional[Path] = None,
     last_route: Optional[str] = None,
+    shadow_prefill: Optional[bool] = None,
 ) -> OrchestratorDecision:
     """Front-facing free decision model that selects which orchestrator takes charge."""
     data = routes_data if routes_data is not None else load_routes()
@@ -577,12 +613,13 @@ def front_desk_decide(
             for k, v in routes.items()
             if not is_explicit_only(k, v)
         )
+        safe_prompt = sanitize_routing_input(prompt, max_chars=500)
         classifier_prompt = (
             "You are the Nexus Front-Desk Decision Model. Pick the best specialist orchestrator to take charge of the user's task. "
             "Prefer free cloud routes when they fit the task. Output ONLY a single-line JSON object with keys: "
-            '{"orchestrator": "opencode"|"council", "route": "<route_key>", "take_charge": true, "reason": "<under 10 words>"}.\n'
+            '{"orchestrator": "opencode"|"council", "route": "<route_key>", "confidence": 0.0-1.0, "take_charge": true, "reason": "<under 10 words>"}.\n'
             f"Available routes: {route_catalog}, or set orchestrator='council' (route='free-reason') for multi-perspective architecture/security debates.\n"
-            f"User request: {prompt[:500]}"
+            f"User request: {safe_prompt}"
         )
         dec_route_name = str(data.get("decision_route") or "").strip()
         dec_route_cfg = routes.get(dec_route_name) if dec_route_name else None
@@ -692,6 +729,36 @@ def front_desk_decide(
             if chosen_route not in routes or is_explicit_only(chosen_route, routes[chosen_route]):
                 chosen_route = resolve_route(prompt, routes_data=data, last_route=last_route)[0]
             reason = str(parsed.get("reason") or f"delegated to @{chosen_route}")[:80]
+            raw_conf = parsed.get("confidence")
+            if raw_conf is not None and chosen_route in _LOW_TIER_ROUTES:
+                try:
+                    conf_val = float(raw_conf)
+                    if 0.3 <= conf_val <= 0.8:
+                        for up_route in _ESCALATION_CHAIN:
+                            if up_route in routes and not is_explicit_only(up_route, routes[up_route]):
+                                chosen_route = up_route
+                                reason = f"escalated (conf={conf_val:.2f}) -> @{up_route}"[:80]
+                                break
+                except (TypeError, ValueError):
+                    pass
+            try:
+                if shadow_prefill is True or (
+                    shadow_prefill is None
+                    and (bool(data.get("shadow_prefill")) or os.environ.get("NEXUS_SHADOW_PREFILL") == "1")
+                ):
+                    from nexus.backends import _HEALTH_TRACKER
+                    from nexus.shadow_prefill import DEFAULT_SHADOW_PREFILL
+
+                    DEFAULT_SHADOW_PREFILL.schedule_warm_prefill(
+                        prompt,
+                        current_route=chosen_route,
+                        routes_data=data,
+                        enabled=True,
+                        health_tracker=_HEALTH_TRACKER,
+                        async_dispatch=True,
+                    )
+            except Exception:
+                pass
             return OrchestratorDecision(
                 orchestrator="council" if orch == "council" else "opencode",
                 route_key=chosen_route,

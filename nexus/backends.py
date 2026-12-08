@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from nexus.drops import SEND_FILE_TOOL_SCHEMA, write_drop_file
@@ -551,14 +552,49 @@ def _normalize_think(value: object) -> object:
     return None
 
 
+_RECAP_FILE_RE = re.compile(r"(?<![:/\w])([A-Za-z0-9_./-]+\.(?:py|ts|js|json|md|rs|go|java|c|h|sh))\b")
+_RECAP_ERR_RE = re.compile(
+    r"(?:error:|exception|traceback|failed|exit(?:\s+code)?\s*[=:]?\s*[1-9]\d*)",
+    re.IGNORECASE,
+)
+
+
+def _extract_policy_invariants(content: str) -> str:
+    """RECAP/CompactionRL: extract action-critical file paths and first error/exit line."""
+    files: list[str] = []
+    for m in _RECAP_FILE_RE.findall(content):
+        if m not in files and "://" not in m:
+            files.append(m)
+        if len(files) >= 3:
+            break
+    err_line = ""
+    for ln in content.splitlines():
+        s = ln.strip()
+        if s and _RECAP_ERR_RE.search(s):
+            err_line = s[:72]
+            break
+    parts: list[str] = []
+    if files:
+        parts.append("files=" + ",".join(files))
+    if err_line:
+        parts.append("err=" + err_line)
+    if not parts:
+        return ""
+    return ("[preserved: " + " | ".join(parts) + "]")[:120]
+
+
 def _clear_old_tool_output(content: str) -> str:
-    """Deterministically replace bulky old tool outputs while preserving concise turns."""
+    """Deterministically replace bulky old tool outputs while preserving concise turns and RECAP invariants."""
     if len(content) <= _HISTORY_TOOL_CLEAR_CHARS:
         return content
     stripped = content.lstrip()
     if any(stripped.startswith(m) or f"\n{m}" in content for m in _TOOL_OUTPUT_MARKERS):
         head = stripped.splitlines()[0][:120].strip()
-        return f"{head}\n[cleared old tool output ({len(content)} chars)]"
+        summary = f"{head}\n[cleared old tool output ({len(content)} chars)]"
+        invariants = _extract_policy_invariants(content)
+        if invariants and (len(summary) + 1 + len(invariants)) < (len(content) * 0.5):
+            return f"{head}\n{invariants}\n[cleared old tool output ({len(content)} chars)]"
+        return summary
     return content
 
 
@@ -680,21 +716,24 @@ def _openai_compat_stream_chunk(obj: dict) -> tuple[str, str]:
     return str(thinking), str(delta.get("content") or "")
 
 
-def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
-    """Normalize dict or JSON-string tool arguments to `(args_dict, json_str)`."""
+def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str, str]:
+    """Normalize dict or JSON-string tool arguments to `(args_dict, json_str, parse_error)`."""
+    if raw is None or raw == "":
+        return {}, "{}", ""
     if isinstance(raw, dict):
-        return raw, json.dumps(raw)
+        return raw, json.dumps(raw), ""
     if isinstance(raw, str):
         text = raw.strip()
-        if text:
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    return parsed, text
-            except json.JSONDecodeError:
-                pass
-        return {}, raw
-    return {}, "{}"
+        if not text:
+            return {}, "{}", ""
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {}, "{}", f"malformed tool arguments JSON: {exc.msg}"
+        if isinstance(parsed, dict):
+            return parsed, text, ""
+        return {}, "{}", f"tool arguments must be a JSON object, got {type(parsed).__name__}"
+    return {}, "{}", f"unsupported tool arguments type: {type(raw).__name__}"
 
 
 def _ollama_tool_calls(obj: dict) -> list[dict[str, Any]]:
@@ -711,8 +750,16 @@ def _ollama_tool_calls(obj: dict) -> list[dict[str, Any]]:
         name = str(fn.get("name") or "").strip()
         if not name:
             continue
-        args, raw_str = _parse_tool_args(fn.get("arguments"))
-        out.append({"id": str(call.get("id") or ""), "name": name, "arguments": args, "raw_args": raw_str})
+        args, raw_str, parse_err = _parse_tool_args(fn.get("arguments"))
+        out.append(
+            {
+                "id": str(call.get("id") or ""),
+                "name": name,
+                "arguments": args,
+                "raw_args": raw_str,
+                "parse_error": parse_err,
+            }
+        )
     return out
 
 
@@ -729,7 +776,10 @@ def _openai_compat_tool_delta(obj: dict, slots: dict[int, dict[str, Any]]) -> No
     for pos, chunk in enumerate(raw_calls):
         if not isinstance(chunk, dict):
             continue
-        idx = int(chunk.get("index") if chunk.get("index") is not None else pos)
+        try:
+            idx = int(chunk.get("index") if chunk.get("index") is not None else pos)
+        except (TypeError, ValueError):
+            idx = pos
         slot = slots.setdefault(idx, {"id": "", "name": "", "raw_args": ""})
         if chunk.get("id"):
             slot["id"] = str(chunk["id"])
@@ -749,8 +799,16 @@ def _finalize_openai_compat_calls(slots: dict[int, dict[str, Any]]) -> list[dict
         name = str(slot.get("name") or "").strip()
         if not name:
             continue
-        args, raw_str = _parse_tool_args(slot.get("raw_args", ""))
-        calls.append({"id": str(slot.get("id") or ""), "name": name, "arguments": args, "raw_args": raw_str})
+        args, raw_str, parse_err = _parse_tool_args(slot.get("raw_args", ""))
+        calls.append(
+            {
+                "id": str(slot.get("id") or ""),
+                "name": name,
+                "arguments": args,
+                "raw_args": raw_str,
+                "parse_error": parse_err,
+            }
+        )
     return calls
 
 
@@ -791,11 +849,22 @@ def _read_http_response(
     """POST a payload and push decoded response lines into `sink`; None terminates."""
     resp = None
     try:
+        scheme = urllib.parse.urlparse(endpoint).scheme.lower()
+        if scheme not in ("http", "https"):
+            errors.append(f"Unsupported endpoint scheme: {scheme or '<empty>'}")
+            return
         req_headers = {"Content-Type": "application/json"}
         if headers:
             req_headers.update(headers)
         req = urllib.request.Request(endpoint, data=payload, headers=req_headers, method="POST")
-        resp = urllib.request.urlopen(req, timeout=max(1.0, min(timeout_s, 30.0)))
+        req_timeout = max(1.0, float(timeout_s))
+        from nexus.shadow_prefill import _is_local_endpoint
+
+        if _is_local_endpoint(endpoint):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp = opener.open(req, timeout=req_timeout)
+        else:
+            resp = urllib.request.urlopen(req, timeout=req_timeout)  # nosec B310 - scheme validated above
         # Expose the raw socket so the caller can unblock a read without touching
         # the buffered response object (closing it would wait on the reader lock).
         raw = getattr(getattr(resp, "fp", None), "raw", None)
@@ -1223,6 +1292,7 @@ def execute_route(
     harness_overlay: Optional[Path] = None,
     use_harness_context: bool = False,
     max_tool_rounds: int = 12,
+    airlock: Optional[Any] = None,
     _fallback_depth: int = 0,
     _h2_depth: int = 0,
 ) -> ExecutionResult:
@@ -1243,6 +1313,17 @@ def execute_route(
     from nexus.tools import execute_tool_call, get_tool_schemas, normalize_agent_mode
 
     span_id = span_id or new_span_id()
+    if airlock is not None:
+        try:
+            airlock.register_span(span_id, parent_id=parent_id)
+        except Exception:
+            pass
+    try:
+        from nexus.shadow_prefill import DEFAULT_SHADOW_PREFILL
+
+        DEFAULT_SHADOW_PREFILL.mark_busy(route_key, True)
+    except Exception:
+        pass
     backend = route_cfg.get("backend", "opencode")
     model = route_cfg.get("model", "opencode/deepseek-v4.1-flash-free")
     intent = route_cfg.get("intent", route_key)
@@ -1719,7 +1800,10 @@ def execute_route(
                 harness_overlay=harness_overlay,
                 use_harness_context=use_harness_context,
                 max_tool_rounds=max_tool_rounds,
+                airlock=airlock,
+                workdir=workdir,
                 _fallback_depth=_fallback_depth + 1,
+                _h2_depth=_h2_depth,
             )
 
         if backend == "opencode":
@@ -2108,6 +2192,7 @@ def execute_route(
                 tools_disabled = False
 
                 for _round in range(max(1, int(max_tool_rounds))):
+                    errors.clear()
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
@@ -2249,13 +2334,19 @@ def execute_route(
                     )
                     for tc in round_calls:
                         t_name = tc["name"] or "send_file"
-                        tool_res, summary = execute_tool_call(
-                            tc,
-                            workspace=workdir,
-                            agent_mode=agent_mode,
-                            drop_dir=drop_dir,
-                            harness_tree=active_tree,
-                        )
+                        if tc.get("parse_error"):
+                            tool_res = {"ok": False, "error": str(tc["parse_error"])}
+                            summary = f"{t_name} · invalid arguments"
+                        else:
+                            tool_res, summary = execute_tool_call(
+                                tc,
+                                workspace=workdir,
+                                agent_mode=agent_mode,
+                                drop_dir=drop_dir,
+                                harness_tree=active_tree,
+                                airlock=airlock,
+                                span_id=span_id,
+                            )
                         if (
                             t_name == "send_file"
                             and tool_res.get("ok")
@@ -2317,7 +2408,14 @@ def execute_route(
 
                 if cancelled:
                     return (
-                        _interrupted(out_text, tok_in, tok_out, thinking="".join(thinking_chunks).strip()),
+                        _interrupted(
+                            out_text,
+                            tok_in,
+                            tok_out,
+                            thinking="".join(thinking_chunks).strip(),
+                            run_model=a_model,
+                            run_tier=a_tier,
+                        ),
                         saw_first_byte,
                     )
                 if timed_out:
@@ -2349,7 +2447,7 @@ def execute_route(
                         tok_in, tok_out, elapsed_ms, err_msg,
                         thinking="".join(thinking_chunks).strip(),
                     ), saw_first_byte
-                if errors and not out_text:
+                if errors:
                     err_msg = _humanize_error(errors[0], 240)
                     _HEALTH_TRACKER.record_failure(
                         endpoint=a_endpoint,
@@ -2368,6 +2466,8 @@ def execute_route(
                         quota_tier=a_tier,
                         status="FAIL",
                         step="http stream error",
+                        tokens_in=tok_in,
+                        tokens_out=tok_out,
                         elapsed_ms=elapsed_ms,
                         error=err_msg,
                         profile=profile,
@@ -2375,7 +2475,9 @@ def execute_route(
                         on_event=on_event,
                     )
                     return ExecutionResult(
-                        trace_id, span_id, attempt_route, a_backend, a_model, a_tier, "FAIL", "", 0, 0, elapsed_ms, err_msg
+                        trace_id, span_id, attempt_route, a_backend, a_model, a_tier, "FAIL",
+                        out_text, tok_in, tok_out, elapsed_ms, err_msg,
+                        thinking="".join(thinking_chunks).strip(),
                     ), saw_first_byte
 
                 _HEALTH_TRACKER.record_success(
@@ -2548,12 +2650,14 @@ def execute_route(
                 if line.strip().startswith("{"):
                     try:
                         ev = json.loads(line)
-                        if ev.get("event") == "result":
-                            res = ev.get("result", {})
-                            out_text = res.get("response", out_text)
-                            u = res.get("usage", {})
-                            tok_in = int(u.get("input_tokens", tok_in) or tok_in)
-                            tok_out = int(u.get("output_tokens", tok_out) or tok_out)
+                        if isinstance(ev, dict) and ev.get("event") == "result":
+                            res = ev.get("result")
+                            if isinstance(res, dict):
+                                out_text = res.get("response", out_text)
+                                u = res.get("usage")
+                                if isinstance(u, dict):
+                                    tok_in = int(u.get("input_tokens", tok_in) or tok_in)
+                                    tok_out = int(u.get("output_tokens", tok_out) or tok_out)
                     except json.JSONDecodeError:
                         pass
 
@@ -2641,4 +2745,10 @@ def execute_route(
             trace_id, span_id, route_key, backend, model, quota_tier, "FAIL", "", 0, 0, elapsed_ms, err_msg
         ))
     finally:
+        try:
+            from nexus.shadow_prefill import DEFAULT_SHADOW_PREFILL
+
+            DEFAULT_SHADOW_PREFILL.mark_busy(route_key, False)
+        except Exception:
+            pass
         stop_spinner_once()

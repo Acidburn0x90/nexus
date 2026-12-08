@@ -1,10 +1,10 @@
 """Curated dark Textual themes and quota-tier colour helpers for the Nexus TUI.
 
-Five themes ship with the TUI. `nexus-charcoal` is the default: a monotone
+Six themes ship with the TUI. `nexus-charcoal` is the default: a monotone
 charcoal palette. The others are drop-in alternatives (`oled-black`,
-`opencode-dark`, `github-slate`, `catppuccin-mocha`) so the TUI can match
+`opencode-dark`, `github-slate`, `catppuccin-mocha`, `gemini-dark`) so the TUI can match
 whatever the terminal is already wearing. Every theme is dark and defines the
-same variable set, which keeps the skeletal `styles.tcss` valid under all five.
+same variable set, which keeps the skeletal `styles.tcss` valid under all six.
 """
 
 from __future__ import annotations

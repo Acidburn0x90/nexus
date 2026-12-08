@@ -6,8 +6,13 @@
   "handoff_max_turns": 8,
   "handoff_max_chars": 6000,
   "routes": {
+    "code": {
+      "fallback": "opencode/mimo-v2.6-flash-free",
+      "quota_tier": "FREE"
+    },
     "refactor": {
       "model": "opencode/deepseek-v4.1-flash-free",
+      "fallback": "opencode/mimo-v2.6-flash-free",
       "quota_tier": "FREE",
       "description": "Multi-file restructuring on zero-cost tier"
     },
@@ -19,6 +24,7 @@
     },
     "context": {
       "model": "opencode/hy4-flash-free",
+      "fallback": "",
       "quota_tier": "FREE",
       "description": "Long-context synthesis on zero-cost tier"
     }

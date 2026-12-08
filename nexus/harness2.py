@@ -293,6 +293,9 @@ def apply_overlay_edits(base_dir: Path, edits: list[dict]) -> tuple[Path, list[s
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
                 dst.write_text(text, encoding="utf-8")
+                src_file = base / rel
+                if src_file.is_file():
+                    shutil.copymode(src_file, dst)
             except OSError as exc:
                 errors.append(f"copy '{rel}': {exc}")
 
@@ -329,6 +332,8 @@ def apply_overlay_edits(base_dir: Path, edits: list[dict]) -> tuple[Path, list[s
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
                 dest.write_text(content, encoding="utf-8")
+                if rel.parts and rel.parts[0] == "scripts":
+                    os.chmod(dest, 0o700)
             except OSError as exc:
                 errors.append(f"{tag}: cannot write '{raw_path}': {exc}")
             continue
@@ -1348,14 +1353,23 @@ def run_h2_task(
     contrastive_summary = " | ".join(s for s in composer_summaries if s.strip())
     stages: list[dict] = []
     if verify is not None:
+        rollout_ok = bool(accepted or reference.status == "DONE")
+        verify_passed = (final_verify_ok is True) and rollout_ok
+        detail = final_verify_detail or (
+            "deterministic verify exit 0" if final_verify_ok else "deterministic verify failed"
+        )
+        err = ""
+        if final_verify_ok is False:
+            err = final_verify_detail or "verify failed"
+        elif not rollout_ok:
+            err = reference.error or f"rollout failed ({reference.status})"
         stages.append(
             {
                 "name": "verify",
-                "passed": final_verify_ok is True,
+                "passed": verify_passed,
                 "skipped": False,
-                "detail": final_verify_detail
-                or ("deterministic verify exit 0" if final_verify_ok else "deterministic verify failed"),
-                "error": "" if final_verify_ok is not False else (final_verify_detail or "verify failed"),
+                "detail": detail,
+                "error": err,
             }
         )
     elif accepted:
@@ -1517,8 +1531,8 @@ def auto_heal_turn(
                     seen_paths.add(edit["path"])
             if diag:
                 summary = f"{summary}; {diag}".strip("; ")
-        # Optionally refine merged edits through composer_route when runner_fn is injected.
-        if runner_fn is not None:
+        # Optionally refine merged edits through composer_route.
+        if runner_fn is not None or len(proposals) >= 2:
             fake_probes = [
                 ProbeResult(label=f"probe-{t}-1", track=t, edits=e, output=d or "proposed")
                 for t, e, d in proposals
@@ -1604,14 +1618,15 @@ def auto_heal_turn(
             )
 
         recovered = retry_status == "DONE" and (final_v_ok is not False)
+        applied_edits = list(composed_edits) if (overlay_arg is not None and composed_edits) else []
         exp_path: Optional[str] = None
-        if recovered:
+        if recovered and applied_edits:
             rec_status = "PASS" if verify_cmd else "CONTRASTIVE_PASS"
             saved = reflect_and_record_experience(
                 domain,
                 task=task,
                 summary=summary or "Harness² auto-heal resolved verification failure",
-                edits=composed_edits or [{"path": "memory.md"}],
+                edits=applied_edits,
                 evidence=[
                     f"verify_ok={final_v_ok}" if verify_cmd else "retry succeeded",
                     (final_v_detail or summary or "recovered")[:160],
@@ -1849,30 +1864,49 @@ def promote_experience(
         result["error"] = "write_project=True requires a workspace path"
         return result
     ws = Path(workspace).expanduser()
-    if _is_protected_workspace(ws):
+    if ws.is_symlink() or _is_protected_workspace(ws):
+        result["ok"] = False
         result["error"] = "refusing to write into a protected path"
         return result
     target_dir = ws / ".nexus"
     target = target_dir / "memory.md"
+    if target_dir.is_symlink() or target.is_symlink():
+        result["ok"] = False
+        result["error"] = "refusing symlink target under .nexus"
+        return result
+    if _is_protected_workspace(target_dir):
+        result["ok"] = False
+        result["error"] = "refusing to write into a protected path"
+        return result
     existing = ""
     if target.is_file():
         try:
             existing = target.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
+            result["ok"] = False
             result["error"] = f"cannot read existing project memory: {exc}"
             return result
     section = f"\n# Nexus promoted experience: {slug}\n\n{text.strip()}\n"
     payload = (existing.rstrip("\n") + "\n" + section) if existing.strip() else section.lstrip("\n")
+    tmp_path: Optional[Path] = None
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".memory.md.", dir=str(target_dir))
-        tmp = Path(tmp_name)
+        tmp_path = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
-        os.replace(tmp, target)
-    except OSError as exc:
-        result["error"] = f"cannot write project memory: {exc}"
-        return result
+        os.replace(tmp_path, target)
+    except BaseException as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            result["ok"] = False
+            result["error"] = f"cannot write project memory: {exc}"
+            return result
+        raise
     result["written"] = True
     result["target"] = str(target)
     return result

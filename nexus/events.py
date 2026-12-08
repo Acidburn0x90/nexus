@@ -8,6 +8,7 @@ keeps lines atomic for the sizes involved here (measured: 4 concurrent writers,
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
@@ -96,13 +97,20 @@ def emit_event(
         record["dry_run"] = True
     payload = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f".{target.name}.lock")
     size_after = 0
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
-        os.write(fd, payload.encode("utf-8"))
-        size_after = os.fstat(fd).st_size
+        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+            size_after = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
     if auto_prune and size_after > AUTO_PRUNE_MAX_BYTES:
         try:
             prune_events(target, keep_lines=AUTO_PRUNE_KEEP_LINES)
@@ -243,34 +251,44 @@ def read_events(
 def prune_events(path: Optional[Path] = None, *, keep_lines: int = 2000) -> tuple[int, int]:
     """Atomically keep only the newest `keep_lines` non-empty lines of the bus."""
     target = Path(path) if path is not None else DEFAULT_EVENTS_PATH
-    try:
-        raw = target.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    if not target.exists():
         return 0, 0
-
-    lines = [line for line in raw.splitlines() if line.strip()]
-    before = len(lines)
-    keep = max(0, int(keep_lines))
-    if before <= keep:
-        return before, before
-
-    kept = lines[-keep:] if keep else []
-    payload = "\n".join(kept) + ("\n" if kept else "")
-    fd, tmp_name = tempfile.mkstemp(prefix=f"{target.name}.", suffix=".tmp", dir=target.parent)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.fchmod(handle.fileno(), 0o644)
-        os.replace(tmp_name, target)
-    except BaseException:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return before, len(kept)
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return 0, 0
+
+        lines = [line for line in raw.splitlines() if line.strip()]
+        before = len(lines)
+        keep = max(0, int(keep_lines))
+        if before <= keep:
+            return before, before
+
+        kept = lines[-keep:] if keep else []
+        payload = "\n".join(kept) + ("\n" if kept else "")
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{target.name}.", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.fchmod(handle.fileno(), 0o644)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return before, len(kept)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def merge_span_events(events: list[dict]) -> list[dict]:

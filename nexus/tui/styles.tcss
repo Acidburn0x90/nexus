@@ -175,7 +175,7 @@ Screen {
 }
 
 #composer-container.tier-local {
-    border-left: thick #60a5fa;
+    border-left: thick $secondary;
 }
 
 #composer-container.tier-premium {

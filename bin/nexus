@@ -543,18 +543,22 @@ def cmd_h2(args: argparse.Namespace) -> int:
             workspace=workdir,
             write_project=bool(getattr(args, "write", False)),
         )
-        if envelope:
-            _print_envelope(
-                "h2.promote",
-                ok=bool(result.get("ok")),
-                data=result if result.get("ok") else None,
-                error_code="experience_missing" if not result.get("ok") else None,
-                error_message=str(result.get("error") or "") or None,
-            )
-            return EXIT_OK if result.get("ok") else EXIT_NOT_FOUND
         if not result.get("ok"):
-            print(f"nexus: h2 promote: {result.get('error')}", file=sys.stderr)
-            return EXIT_NOT_FOUND
+            is_protected = "protected" in str(result.get("error") or "").lower()
+            if envelope:
+                _print_envelope(
+                    "h2.promote",
+                    ok=False,
+                    data=None,
+                    error_code="protected_path" if is_protected else "experience_missing",
+                    error_message=str(result.get("error") or "") or None,
+                )
+            else:
+                print(f"nexus: h2 promote: {result.get('error')}", file=sys.stderr)
+            return EXIT_REFUSED if is_protected else EXIT_NOT_FOUND
+        if envelope:
+            _print_envelope("h2.promote", ok=True, data=result)
+            return EXIT_OK
         if result.get("written"):
             print(
                 f"[nexus] Promoted {result['domain']} ({result['entries']} lesson(s)) "
@@ -804,7 +808,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         from nexus.evolve import detect_improvement_opportunities
 
-        tail_events = read_events(path=events_path, limit=500)
+        tail_events = read_events(path=events_path, limit=1000)
         sim_for_opps = load_sim(sim_path) if sim_path.exists() else None
         opps = detect_improvement_opportunities(
             tail_events, ledger=sim_for_opps, routes_data=routes_data, errata=errata_entries
@@ -816,7 +820,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    doctor_ok = ok and trust_ok and harness_ok
+    doctor_ok = ok and trust_ok and harness_ok and sim_ok
     doctor_data = {
         "ok": doctor_ok,
         "binaries": {k: bool(v) for k, v in binaries.items()},
@@ -826,6 +830,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "errata": err_summary,
         "shadow": shadow_stats,
         "sim_valid": sim_ok,
+        "sim_errors": sim_errors,
         "harness": harness_status,
         "harness_ok": harness_ok,
         "harness_error": harness_error,
@@ -842,7 +847,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             ok=doctor_ok,
             data=doctor_data if doctor_ok else None,
             error_code=("integrity_error" if not trust_ok else "doctor_failed") if not doctor_ok else None,
-            error_message="; ".join(errors + trust_errors + ([harness_error] if harness_error else []))
+            error_message="; ".join(
+                errors + trust_errors + sim_errors + ([harness_error] if harness_error else [])
+            )
             if not doctor_ok
             else None,
         )
@@ -890,7 +897,7 @@ def cmd_sim(args: argparse.Namespace) -> int:
         if envelope:
             _print_envelope("sim.init", ok=True, data={"path": str(sim_path), "domain": ledger["context"]["domain"]})
             return EXIT_OK
-        print(status_line("ok", f"initialized SIM ledger -> {sim_path}", color=color))
+        print(status_line("ok", f"initialized SIM ledger -> {sim_path}", color=color), file=sys.stderr)
         return 0
 
     if action == "carry":
@@ -898,6 +905,9 @@ def cmd_sim(args: argparse.Namespace) -> int:
         try:
             source = load_sim(src_path, strict=True)
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("sim.carry", ok=False, error_code="sim_error", error_message=str(exc))
+                return 1
             print(f"nexus: sim carry: {exc}", file=sys.stderr)
             return 1
         carried = carry_forward(
@@ -906,12 +916,16 @@ def cmd_sim(args: argparse.Namespace) -> int:
             into_run=str(getattr(args, "into_run")),
         )
         save_sim(carried, sim_path)
+        if envelope:
+            _print_envelope("sim.carry", ok=True, data={"path": str(sim_path)})
+            return EXIT_OK
         print(
             status_line(
                 "ok",
                 f"carried {getattr(args, 'from_run')} -> {getattr(args, 'into_run')} · saved {sim_path}",
                 color=color,
-            )
+            ),
+            file=sys.stderr,
         )
         return 0
 
@@ -920,16 +934,27 @@ def cmd_sim(args: argparse.Namespace) -> int:
             ledger = load_sim(sim_path, strict=sim_path.exists())
             merged = merge_problems(ledger, str(args.source_id), str(args.target_id))
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("sim.merge", ok=False, error_code="sim_error", error_message=str(exc))
+                return 1
             print(f"nexus: sim merge: {exc}", file=sys.stderr)
             return 1
         save_sim(ledger, sim_path)
+        if envelope:
+            _print_envelope(
+                "sim.merge",
+                ok=True,
+                data={"path": str(sim_path), "source": str(args.source_id), "target": str(args.target_id)},
+            )
+            return EXIT_OK
         print(
             status_line(
                 "ok",
                 f"merged {args.source_id} -> {args.target_id} "
                 f"({len(merged.get('attempts') or [])} attempt(s)) · saved {sim_path}",
                 color=color,
-            )
+            ),
+            file=sys.stderr,
         )
         return 0
 
@@ -937,6 +962,9 @@ def cmd_sim(args: argparse.Namespace) -> int:
         try:
             ledger = load_sim(sim_path, strict=sim_path.exists())
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("sim.compact", ok=False, error_code="sim_error", error_message=str(exc))
+                return 1
             print(f"nexus: sim compact: {exc}", file=sys.stderr)
             return 1
         compacted, archive = compact_sim(
@@ -945,16 +973,28 @@ def cmd_sim(args: argparse.Namespace) -> int:
             keep_recent_attempts=max(1, int(getattr(args, "keep", 3))),
         )
         save_sim(compacted, sim_path)
+        if envelope:
+            _print_envelope(
+                "sim.compact",
+                ok=True,
+                data={
+                    "path": str(sim_path),
+                    "problems": len(compacted.get("problems") or []),
+                    "archive": str(archive) if archive is not None else None,
+                },
+            )
+            return EXIT_OK
         print(
             status_line(
                 "ok",
                 f"compacted SIM ledger -> {sim_path} "
                 f"({len(compacted.get('problems') or [])} problem(s))",
                 color=color,
-            )
+            ),
+            file=sys.stderr,
         )
         if archive is not None:
-            print(status_line("info", f"archived previous ledger -> {archive}", color=color))
+            print(status_line("info", f"archived previous ledger -> {archive}", color=color), file=sys.stderr)
         return 0
 
     if action == "validate":
@@ -1026,9 +1066,13 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     events_path = Path(getattr(args, "events_file", DEFAULT_EVENTS_PATH))
     scope_arg = getattr(args, "scope", None)
+    envelope = bool(getattr(args, "envelope", False))
     try:
         objective = normalize_objective(getattr(args, "objective", "balanced"))
     except ValueError as exc:
+        if envelope:
+            _print_envelope("evolve", ok=False, error_code="usage", error_message=str(exc))
+            return EXIT_USAGE
         print(f"nexus: evolve: {exc}", file=sys.stderr)
         return 2
 
@@ -1051,12 +1095,18 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     try:
         spec = BenchmarkSpec.load(benchmark_path)
     except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope(f"evolve.{action}", ok=False, error_code="spec_error", error_message=str(exc))
+            return 1
         print(f"nexus: evolve: {exc}", file=sys.stderr)
         return 1
 
     if action == "eval":
         split = str(getattr(args, "split", "evolve") or "evolve").replace("-", "_")
         if split not in ("evolve", "held_out"):
+            if envelope:
+                _print_envelope("evolve.eval", ok=False, error_code="usage", error_message=f"unknown split '{split}'")
+                return EXIT_USAGE
             print(f"nexus: evolve eval: unknown split '{split}'", file=sys.stderr)
             return 2
         profile_name = getattr(args, "profile", None)
@@ -1069,6 +1119,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 base_routes = load_routes(base_file) if base_file.is_file() else load_routes()
                 resolved = resolve_profile_routes(prof, base_routes)
             except (OSError, ValueError) as exc:
+                if envelope:
+                    _print_envelope("evolve.eval", ok=False, error_code="profile_error", error_message=str(exc))
+                    return 1
                 print(f"nexus: evolve eval: {exc}", file=sys.stderr)
                 return 1
             tmp_profile_dir = tempfile.TemporaryDirectory(prefix="nexus-evolve-prof-")
@@ -1088,11 +1141,32 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 policy_routes=policy_routes,
             )
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("evolve.eval", ok=False, error_code="eval_error", error_message=str(exc))
+                return 1
             print(f"nexus: evolve eval: {exc}", file=sys.stderr)
             return 1
         finally:
             if tmp_profile_dir is not None:
                 tmp_profile_dir.cleanup()
+        strict_fail = bool(getattr(args, "strict", False) and report.passed < report.total)
+        if envelope:
+            _print_envelope(
+                "evolve.eval",
+                ok=not strict_fail,
+                data={
+                    "split": report.split,
+                    "passed": report.passed,
+                    "total": report.total,
+                    "score": report.score,
+                    "failing_ids": report.failing_ids(),
+                }
+                if not strict_fail
+                else None,
+                error_code="eval_failed" if strict_fail else None,
+                error_message=f"{report.passed}/{report.total} passed" if strict_fail else None,
+            )
+            return EXIT_OK if not strict_fail else 1
         print(
             f"EVOLVE_EVAL | split={report.split} passed={report.passed}/{report.total} "
             f"({report.score:.1%})"
@@ -1101,18 +1175,24 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             for task_id in report.failing_ids():
                 trace = (report.traces or {}).get(task_id, "no trace")
                 print(f"  ✗ {task_id}: {trace}")
-        if getattr(args, "strict", False) and report.passed < report.total:
+        if strict_fail:
             return 1
         return 0
 
     if action == "challenge":
         seed_arg = getattr(args, "seed_dir", None)
         if seed_arg is None:
+            if envelope:
+                _print_envelope("evolve.challenge", ok=False, error_code="usage", error_message="--seed-dir is required")
+                return EXIT_USAGE
             print("nexus: evolve challenge: --seed-dir is required", file=sys.stderr)
             return 2
         try:
             inherited = load_sim(sim_path, strict=sim_path.exists())
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("evolve.challenge", ok=False, error_code="sim_error", error_message=str(exc))
+                return 1
             print(f"nexus: evolve challenge: {exc}", file=sys.stderr)
             return 1
         _log(
@@ -1137,8 +1217,14 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 events_path=events_path,
             )
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("evolve.challenge", ok=False, error_code="challenge_error", error_message=str(exc))
+                return 1
             print(f"nexus: evolve challenge: {exc}", file=sys.stderr)
             return 1
+        if envelope:
+            _print_envelope("evolve.challenge", ok=True, data=result)
+            return EXIT_OK
         continued = float(result.get("continued_held_out") or 0.0)
         fresh = float(result.get("fresh_held_out") or 0.0)
         delta = float(result.get("delta") or 0.0)
@@ -1155,6 +1241,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     try:
         ledger = load_sim(sim_path, strict=sim_path.exists())
     except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope("evolve.run", ok=False, error_code="sim_error", error_message=str(exc))
+            return 1
         print(f"nexus: evolve run: {exc}", file=sys.stderr)
         return 1
     try:
@@ -1165,6 +1254,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         else:
             policy = ScopePolicy.load()
     except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope("evolve.run", ok=False, error_code="policy_error", error_message=str(exc))
+            return 1
         print(f"nexus: evolve run: {exc}", file=sys.stderr)
         return 1
 
@@ -1174,6 +1266,14 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     tmp_run_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     if profile_name:
         if apply_changes:
+            if envelope:
+                _print_envelope(
+                    "evolve.run",
+                    ok=False,
+                    error_code="usage",
+                    error_message="--profile cannot be combined with --apply",
+                )
+                return EXIT_USAGE
             print("nexus: evolve run: --profile cannot be combined with --apply", file=sys.stderr)
             return 2
         try:
@@ -1182,6 +1282,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             base_routes = load_routes(base_file) if base_file.is_file() else load_routes()
             resolved = resolve_profile_routes(prof, base_routes)
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("evolve.run", ok=False, error_code="profile_error", error_message=str(exc))
+                return 1
             print(f"nexus: evolve run: {exc}", file=sys.stderr)
             return 1
         tmp_run_dir = tempfile.TemporaryDirectory(prefix="nexus-evolve-run-")
@@ -1229,9 +1332,10 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             allow_fallback=not bool(getattr(args, "no_fallback", False)),
             objective=objective,
             explorer_routes=getattr(args, "explorer_routes", None),
-            parallel_candidates=bool(getattr(args, "parallel", False)),
+            parallel_candidates=getattr(args, "parallel", None),
             compose_candidates=bool(getattr(args, "compose", False)),
             mode=str(getattr(args, "mode", "parallel") or "parallel"),
+            allow_soft_hurt=bool(getattr(args, "soft_hurt", False)),
         )
     except (OSError, ValueError) as exc:
         if getattr(args, "envelope", False):
@@ -1313,23 +1417,27 @@ def cmd_evolve(args: argparse.Namespace) -> int:
 def cmd_profile(args: argparse.Namespace) -> int:
     """List, inspect, or initialize Nexus entity configuration profiles."""
     color = not getattr(args, "no_color", False)
+    envelope = bool(getattr(args, "envelope", False))
     action = getattr(args, "profile_action", None) or "list"
     as_json = bool(getattr(args, "json", False))
 
     if action == "list":
         profiles = list_profiles()
+        payload = [
+            {
+                "name": p.name,
+                "mode": p.mode,
+                "description": p.description,
+                "default_route": p.default_route,
+                "decision_model": p.decision_model,
+                "source": str(p.source_path) if p.source_path else "",
+            }
+            for p in profiles
+        ]
+        if envelope:
+            _print_envelope("profile.list", ok=True, data={"profiles": payload})
+            return EXIT_OK
         if as_json:
-            payload = [
-                {
-                    "name": p.name,
-                    "mode": p.mode,
-                    "description": p.description,
-                    "default_route": p.default_route,
-                    "decision_model": p.decision_model,
-                    "source": str(p.source_path) if p.source_path else "",
-                }
-                for p in profiles
-            ]
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
         width = max(72, min(108, shutil.get_terminal_size(fallback=(96, 30)).columns))
@@ -1352,24 +1460,30 @@ def cmd_profile(args: argparse.Namespace) -> int:
         try:
             prof = load_profile(target)
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("profile.show", ok=False, error_code="not_found", error_message=str(exc))
+                return EXIT_NOT_FOUND
             print(f"nexus: profile show: {exc}", file=sys.stderr)
             return 1
         resolved = resolve_profile_routes(prof, load_routes())
+        payload = {
+            "name": prof.name,
+            "mode": prof.mode,
+            "description": prof.description,
+            "default_route": prof.default_route,
+            "decision_model": prof.decision_model,
+            "council_roles": prof.council_roles,
+            "replace_routes": prof.replace_routes,
+            "handoff_max_turns": prof.handoff_max_turns,
+            "handoff_max_chars": prof.handoff_max_chars,
+            "system_persona": prof.system_persona,
+            "source": str(prof.source_path) if prof.source_path else "",
+            "resolved_routes": resolved,
+        }
+        if envelope:
+            _print_envelope("profile.show", ok=True, data=payload)
+            return EXIT_OK
         if as_json:
-            payload = {
-                "name": prof.name,
-                "mode": prof.mode,
-                "description": prof.description,
-                "default_route": prof.default_route,
-                "decision_model": prof.decision_model,
-                "council_roles": prof.council_roles,
-                "replace_routes": prof.replace_routes,
-                "handoff_max_turns": prof.handoff_max_turns,
-                "handoff_max_chars": prof.handoff_max_chars,
-                "system_persona": prof.system_persona,
-                "source": str(prof.source_path) if prof.source_path else "",
-                "resolved_routes": resolved,
-            }
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
         print(
@@ -1386,6 +1500,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
     if action == "init":
         name = str(getattr(args, "name", "") or "").strip()
         if not name:
+            if envelope:
+                _print_envelope("profile.init", ok=False, error_code="usage", error_message="name is required")
+                return EXIT_USAGE
             print("nexus: profile init: name is required", file=sys.stderr)
             return 2
         base_name = getattr(args, "base", None)
@@ -1416,8 +1533,14 @@ def cmd_profile(args: argparse.Namespace) -> int:
                 )
             dest = save_user_profile(prof)
         except (OSError, ValueError) as exc:
+            if envelope:
+                _print_envelope("profile.init", ok=False, error_code="profile_error", error_message=str(exc))
+                return 1
             print(f"nexus: profile init: {exc}", file=sys.stderr)
             return 1
+        if envelope:
+            _print_envelope("profile.init", ok=True, data={"name": prof.name, "mode": prof.mode, "path": str(dest)})
+            return EXIT_OK
         print(f"PROFILE | initialized {prof.name} (mode={prof.mode}) -> {dest}")
         return 0
 
@@ -1446,7 +1569,11 @@ def cmd_stats(args: argparse.Namespace) -> int:
         try:
             from nexus.evolve import detect_improvement_opportunities
 
-            opps = detect_improvement_opportunities(events, routes_data=load_routes(), errata=read_errata())
+            sim_path = resolve_sim_path(getattr(args, "sim", None))
+            sim_ledger = load_sim(sim_path) if sim_path.exists() else None
+            opps = detect_improvement_opportunities(
+                events[-1000:], ledger=sim_ledger, routes_data=load_routes(), errata=read_errata()
+            )
             actionable = [o for o in opps if o.get("priority") in ("high", "medium")]
             if actionable:
                 print(f"IMPROVE | {len(actionable)} opportunity(ies) — run 'nexus evolve suggest'")
@@ -1499,7 +1626,8 @@ def cmd_errata(args: argparse.Namespace) -> int:
                 "ok",
                 f"{rec['id']} logged ({rec['kind']}{fp_note} · @{rec['route'] or 'unknown'} · {rec['trace_id'] or '-'})",
                 color=color,
-            )
+            ),
+            file=sys.stderr,
         )
         return 0
 
@@ -1553,6 +1681,32 @@ def cmd_assay(args: argparse.Namespace) -> int:
             return 0
         print(render_isa_summary(isa, width=width))
         return 0
+
+    if action == "specbench":
+        from nexus.assay import run_compositional_specbench
+
+        receipt = run_compositional_specbench()
+        ok = receipt.get("verdict") == "PASS" and not receipt.get("reward_hacking_suspected")
+        if envelope:
+            _print_envelope(
+                "assay.specbench",
+                ok=ok,
+                data=receipt if ok else None,
+                error_code="specbench_failed" if not ok else None,
+                error_message=f"verdict={receipt.get('verdict')} gap={receipt.get('reward_hacking_gap')}"
+                if not ok
+                else None,
+            )
+            return EXIT_OK if ok else EXIT_INTEGRITY
+        if json_out:
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+            return 0 if ok else EXIT_INTEGRITY
+        print(
+            f"ASSAY_SPECBENCH | verdict={receipt.get('verdict')} "
+            f"visible={receipt.get('visible_score'):.2f} hidden={receipt.get('hidden_score'):.2f} "
+            f"gap={receipt.get('reward_hacking_gap'):.2f}"
+        )
+        return 0 if ok else EXIT_INTEGRITY
 
     if action == "shadow":
         shadow_path = Path(getattr(args, "path")) if getattr(args, "path", None) else resolve_shadow_path()
@@ -1633,11 +1787,15 @@ def cmd_assay(args: argparse.Namespace) -> int:
 def cmd_bench(args: argparse.Namespace) -> int:
     """Benchmark multiple configuration profiles side-by-side on a benchmark split."""
     color = not getattr(args, "no_color", False)
+    envelope = bool(getattr(args, "envelope", False))
     workspace = Path(getattr(args, "workspace", None) or PROJECT_ROOT)
     benchmark_arg = getattr(args, "benchmark", None)
     benchmark_path = Path(benchmark_arg) if benchmark_arg else None
     split = str(getattr(args, "split", "evolve") or "evolve").replace("-", "_")
     if split not in ("evolve", "held_out"):
+        if envelope:
+            _print_envelope("bench", ok=False, error_code="usage", error_message=f"unknown split '{split}'")
+            return EXIT_USAGE
         print(f"nexus: bench: unknown split '{split}'", file=sys.stderr)
         return 2
     raw_profiles = getattr(args, "profiles", None) or ""
@@ -1650,8 +1808,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
             split=split,
         )
     except (OSError, ValueError) as exc:
+        if envelope:
+            _print_envelope("bench", ok=False, error_code="bench_error", error_message=str(exc))
+            return 1
         print(f"nexus: bench: {exc}", file=sys.stderr)
         return 1
+    if envelope:
+        _print_envelope("bench", ok=True, data={"split": split, "rows": rows})
+        return EXIT_OK
     if getattr(args, "json", False):
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
@@ -1721,9 +1885,10 @@ def dispatch_with_front_desk(
             out_file=out_file,
             agent_mode=agent_mode,
         )
-        synth_cfg = dict((active_routes_data.get("routes") or {}).get(synth_res.route) or {}) if synth_res else {}
+        synth_key = synth_res.route.removeprefix("synth:") if synth_res else str(profile.default_route or "code")
+        synth_cfg = dict((active_routes_data.get("routes") or {}).get(synth_key) or {}) if synth_res else {}
         synth_dec = OrchestratorDecision(
-            route_key=synth_res.route if synth_res else str(profile.default_route or "code"),
+            route_key=synth_key,
             route_cfg=synth_cfg,
             reason=f"ensemble ({profile.name})",
             orchestrator="ensemble",
@@ -3076,7 +3241,7 @@ def _add_evolve_flags(subparser: argparse.ArgumentParser, *, suppress_existing: 
     subparser.add_argument(
         "--parallel",
         action="store_true",
-        default=default(False),
+        default=default(None),
         help="Run candidate proposals concurrently via ThreadPoolExecutor",
     )
     subparser.add_argument(
@@ -3118,6 +3283,10 @@ def _add_evolve_flags(subparser: argparse.ArgumentParser, *, suppress_existing: 
         choices=["accuracy", "speed", "efficiency", "open-model", "open_model", "balanced"],
         default=default("balanced"),
         help="Optimization objective (default: balanced)",
+    )
+    subparser.add_argument(
+        "--soft-hurt", action="store_true", default=default(False),
+        help="Enable GUARD Soft-HURT regret gating (gains must outweigh 2x regressions)",
     )
     subparser.add_argument(
         "--profile", default=argparse.SUPPRESS,
@@ -3244,18 +3413,21 @@ def build_parser() -> argparse.ArgumentParser:
     sq_sub = p_square.add_subparsers(dest="square_action")
 
     p_sq_read = sq_sub.add_parser("read", help="Display BOARD.md and recent square.jsonl feed")
-    p_sq_read.add_argument("-n", "--limit", type=int, default=10)
-    p_sq_read.add_argument("-t", "--tag", default=None)
+    p_sq_read.add_argument("-n", "--limit", type=int, default=argparse.SUPPRESS)
+    p_sq_read.add_argument("-t", "--tag", default=argparse.SUPPRESS)
+    _add_output_flags(p_sq_read)
 
     p_sq_post = sq_sub.add_parser("post", help="Append an atomic note/finding to square.jsonl")
     p_sq_post.add_argument("-a", "--author", default="agent", help="Author harness/agent name")
     p_sq_post.add_argument("-m", "--model", default="manual", help="Model ID")
-    p_sq_post.add_argument("-t", "--tag", default="note", help="Topic tag (e.g. finding, handoff, blocker)")
+    p_sq_post.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="Topic tag (e.g. finding, handoff, blocker)")
     p_sq_post.add_argument("--verified", action="store_true", help="Mark entry as terminal-verified")
+    _add_output_flags(p_sq_post)
     p_sq_post.add_argument("message", nargs="+", help="Post content")
 
     p_sq_board = sq_sub.add_parser("board", help="View, set, or clear the pinned BOARD.md bulletin")
     p_sq_board.add_argument("-a", "--author", default="agent", help="Author updating the board")
+    _add_output_flags(p_sq_board)
     p_sq_board.add_argument("content", nargs="*", help="New markdown content (or 'clear')")
 
     p_tui = subparsers.add_parser("tui", help="Launch the full-screen Textual TUI")
@@ -3466,7 +3638,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_flags(p_stats)
 
     p_errata = subparsers.add_parser("errata", help="Record or inspect verbatim user complaints and false passes")
-    p_errata.add_argument("--route", default=None, help="Filter or attribute to a route key")
+    p_errata.add_argument("--route", default=argparse.SUPPRESS, help="Filter or attribute to a route key")
     p_errata.add_argument("--limit", type=int, default=20, help="Recent entries shown (default: 20)")
     p_errata.add_argument("--json", action="store_true", help="Output errata as JSON")
     _add_output_flags(p_errata)
@@ -3509,6 +3681,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_as_sh.add_argument("--path", type=Path, default=None, help="Shadow log JSONL path")
     p_as_sh.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     _add_output_flags(p_as_sh)
+    p_as_sb = as_sub.add_parser("specbench", help="Run visible vs hidden compositional SpecBench audit")
+    p_as_sb.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    _add_output_flags(p_as_sb)
 
     p_bench = subparsers.add_parser("bench", help="Benchmark multiple configuration profiles side-by-side")
     p_bench.add_argument("--profiles", default=None, help="Comma-separated profile names (default: all discovered)")
@@ -3517,6 +3692,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--workspace", type=Path, default=None, help="Workspace root for base routes.json")
     p_bench.add_argument("--json", action="store_true", help="Output benchmark rows as JSON")
     _add_output_flags(p_bench)
+
+    p_sleep = subparsers.add_parser("sleep", help="SkillOpt-Sleep offline skill evolution and staged adoption")
+    _add_output_flags(p_sleep)
+    sl_sub = p_sleep.add_subparsers(dest="sleep_action")
+    p_sl_status = sl_sub.add_parser("status", help="List pending staged sleep proposals (default)")
+    _add_output_flags(p_sl_status)
+    p_sl_run = sl_sub.add_parser("run", help="Run a SkillOpt-Sleep harvest & stage cycle")
+    p_sl_run.add_argument("--skill", type=Path, required=True, help="Target SKILL.md path")
+    p_sl_run.add_argument("--epoch", type=int, default=0, help="Cosine budget epoch")
+    p_sl_run.add_argument("--total-epochs", type=int, default=4, help="Total epochs")
+    p_sl_run.add_argument("--max-tokens", type=int, default=20000, help="Nightly token cap")
+    _add_output_flags(p_sl_run)
+    p_sl_adopt = sl_sub.add_parser("adopt", help="Adopt a staged sleep proposal")
+    p_sl_adopt.add_argument("proposal_id", help="Proposal ID")
+    _add_output_flags(p_sl_adopt)
+    p_sl_rej = sl_sub.add_parser("reject", help="Reject a staged sleep proposal")
+    p_sl_rej.add_argument("proposal_id", help="Proposal ID")
+    p_sl_rej.add_argument("--reason", default="manual_reject", help="Rejection reason")
+    _add_output_flags(p_sl_rej)
+
+    p_pr = subparsers.add_parser("probe-refine", help="Audit and refine AGENTS.md/CLAUDE.md guidance")
+    p_pr.add_argument("path", type=Path, help="Path to guidance markdown file")
+    p_pr.add_argument("--apply", action="store_true", help="Write refined guidance back to file")
+    p_pr.add_argument("--json", action="store_true", help="Emit JSON result")
+    _add_output_flags(p_pr)
+
+    p_trials = subparsers.add_parser("trials", help="Manage Octomind Shadow -> Trial -> Active -> Retired trials")
+    _add_output_flags(p_trials)
+    tr_sub = p_trials.add_subparsers(dest="trials_action")
+    p_tr_list = tr_sub.add_parser("list", help="List trials (default)")
+    _add_output_flags(p_tr_list)
+    p_tr_cr = tr_sub.add_parser("create", help="Create a Shadow trial (<=400 chars)")
+    p_tr_cr.add_argument("trial_id", help="Trial ID")
+    p_tr_cr.add_argument("guidance", help="Advisory guidance text")
+    _add_output_flags(p_tr_cr)
+    p_tr_rec = tr_sub.add_parser("record", help="Record control/treatment outcome")
+    p_tr_rec.add_argument("trial_id", help="Trial ID")
+    p_tr_rec.add_argument("arm", choices=["control", "treatment"], help="Arm")
+    p_tr_rec.add_argument("--passed", action="store_true", help="Mark outcome passed")
+    _add_output_flags(p_tr_rec)
+    p_tr_ev = tr_sub.add_parser("eval", help="Evaluate posterior z-score gate")
+    p_tr_ev.add_argument("trial_id", help="Trial ID")
+    _add_output_flags(p_tr_ev)
+    p_tr_pr = tr_sub.add_parser("promote", help="Promote trial state")
+    p_tr_pr.add_argument("trial_id", help="Trial ID")
+    p_tr_pr.add_argument("--force", action="store_true", help="Force Trial -> Active")
+    _add_output_flags(p_tr_pr)
+    p_tr_ret = tr_sub.add_parser("retire", help="Retire a trial")
+    p_tr_ret.add_argument("trial_id", help="Trial ID")
+    _add_output_flags(p_tr_ret)
 
     return parser
 
@@ -3556,6 +3781,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "assay",
         "harness",
         "h2",
+        "sleep",
+        "probe-refine",
+        "trials",
     }
 
     # Allow bare `nexus "@reason Prompt"` or `nexus "Prompt"` shorthand, including
@@ -3615,6 +3843,177 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if args.subcommand == "h2":
             return cmd_h2(args)
+
+        if args.subcommand == "sleep":
+            from nexus.sleep import adopt_staged_proposal, list_staged_proposals, reject_staged_proposal, run_sleep_cycle
+
+            act = getattr(args, "sleep_action", None) or "status"
+            envelope = bool(getattr(args, "envelope", False))
+            if act == "status":
+                items = list_staged_proposals()
+                payload = {"pending": len(items), "proposals": [{"id": x["id"], "skill": x["skill_path"], "bullets": x["bullets"]} for x in items]}
+                if envelope:
+                    _print_envelope("sleep.status", ok=True, data=payload)
+                    return EXIT_OK
+                print(json.dumps(payload, indent=2))
+                return 0
+            if act == "run":
+                res = run_sleep_cycle(
+                    skill_path=args.skill,
+                    epoch=args.epoch,
+                    total_epochs=args.total_epochs,
+                    max_tokens_per_night=args.max_tokens,
+                )
+                ok_sleep = res.get("status") in ("staged", "noop")
+                if envelope:
+                    _print_envelope(
+                        "sleep.run",
+                        ok=ok_sleep,
+                        data=res if ok_sleep else None,
+                        error_code=None if ok_sleep else str(res.get("status") or "sleep_failed"),
+                        error_message=None if ok_sleep else str(res.get("reason") or "sleep cycle failed"),
+                    )
+                    return EXIT_OK if ok_sleep else 1
+                print(json.dumps(res, indent=2))
+                return 0 if ok_sleep else 1
+            if act == "adopt":
+                res = adopt_staged_proposal(args.proposal_id)
+                ok_adopt = res.get("status") == "adopted"
+                if envelope:
+                    _print_envelope(
+                        "sleep.adopt",
+                        ok=ok_adopt,
+                        data=res if ok_adopt else None,
+                        error_code=None if ok_adopt else "not_found",
+                        error_message=None if ok_adopt else str(res.get("reason") or "adopt failed"),
+                    )
+                    return EXIT_OK if ok_adopt else 1
+                print(json.dumps(res, indent=2))
+                return 0 if ok_adopt else 1
+            if act == "reject":
+                res = reject_staged_proposal(args.proposal_id, reason=args.reason)
+                ok_rej = res.get("status") == "rejected"
+                if envelope:
+                    _print_envelope(
+                        "sleep.reject",
+                        ok=ok_rej,
+                        data=res if ok_rej else None,
+                        error_code=None if ok_rej else "not_found",
+                        error_message=None if ok_rej else str(res.get("reason") or "reject failed"),
+                    )
+                    return EXIT_OK if ok_rej else 1
+                print(json.dumps(res, indent=2))
+                return 0 if ok_rej else 1
+            return 2
+
+        if args.subcommand == "probe-refine":
+            from nexus.drops import get_protected_paths
+            from nexus.probe_refine import run_probe_refine
+
+            envelope = bool(getattr(args, "envelope", False))
+            res = run_probe_refine(args.path)
+            if res.get("status") == "error":
+                msg = str(res.get("reason") or "probe-refine failed")
+                if envelope:
+                    _print_envelope("probe-refine", ok=False, error_code="not_found", error_message=msg)
+                    return EXIT_NOT_FOUND
+                if args.json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(f"nexus: probe-refine: {msg}", file=sys.stderr)
+                return EXIT_NOT_FOUND
+            if args.apply and res.get("status") == "refined":
+                target = Path(args.path).expanduser()
+                if target.is_symlink():
+                    msg = f"refusing symlink target: {target}"
+                    if envelope:
+                        _print_envelope("probe-refine", ok=False, error_code="protected_path", error_message=msg)
+                    else:
+                        print(f"nexus: probe-refine: {msg}", file=sys.stderr)
+                    return EXIT_REFUSED
+                try:
+                    resolved_target = target.resolve()
+                    for prot in get_protected_paths():
+                        if resolved_target == prot or resolved_target.is_relative_to(prot):
+                            msg = f"refusing protected path: {prot}"
+                            if envelope:
+                                _print_envelope("probe-refine", ok=False, error_code="protected_path", error_message=msg)
+                            else:
+                                print(f"nexus: probe-refine: {msg}", file=sys.stderr)
+                            return EXIT_REFUSED
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            handle.write(res["refined_text"])
+                        os.replace(tmp_name, target)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                except OSError as exc:
+                    if envelope:
+                        _print_envelope("probe-refine", ok=False, error_code="io_error", error_message=str(exc))
+                    else:
+                        print(f"nexus: probe-refine: {exc}", file=sys.stderr)
+                    return EXIT_INTERNAL
+            payload = {k: v for k, v in res.items() if k != "refined_text"}
+            if envelope:
+                _print_envelope("probe-refine", ok=True, data=payload)
+                return EXIT_OK
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"PROBE_REFINE | status={res['status']} | {res.get('bytes_before')}B -> {res.get('bytes_after')}B")
+                if res.get("diff"):
+                    print(res["diff"])
+            return 0
+
+        if args.subcommand == "trials":
+            from nexus.trials import create_trial, evaluate_trial, load_trials, promote_trial, record_outcome, retire_trial
+
+            act = getattr(args, "trials_action", None) or "list"
+            envelope = bool(getattr(args, "envelope", False))
+            try:
+                if act == "list":
+                    out_data = load_trials()
+                elif act == "create":
+                    out_data = create_trial(args.trial_id, args.guidance)
+                elif act == "record":
+                    out_data = record_outcome(args.trial_id, args.arm, bool(args.passed))
+                elif act == "eval":
+                    out_data = evaluate_trial(args.trial_id)
+                elif act == "promote":
+                    out_data = promote_trial(args.trial_id, force=bool(args.force))
+                elif act == "retire":
+                    out_data = retire_trial(args.trial_id)
+                else:
+                    return 2
+            except KeyError as exc:
+                msg = str(exc.args[0] if exc.args else exc)
+                if envelope:
+                    _print_envelope(f"trials.{act}", ok=False, error_code="not_found", error_message=msg)
+                else:
+                    print(f"nexus: trials {act}: {msg}", file=sys.stderr)
+                return EXIT_NOT_FOUND
+            except ValueError as exc:
+                if envelope:
+                    _print_envelope(f"trials.{act}", ok=False, error_code="usage", error_message=str(exc))
+                else:
+                    print(f"nexus: trials {act}: {exc}", file=sys.stderr)
+                return EXIT_USAGE
+            except OSError as exc:
+                if envelope:
+                    _print_envelope(f"trials.{act}", ok=False, error_code="io_error", error_message=str(exc))
+                else:
+                    print(f"nexus: trials {act}: {exc}", file=sys.stderr)
+                return EXIT_INTERNAL
+            if envelope:
+                _print_envelope(f"trials.{act}", ok=True, data=out_data)
+                return EXIT_OK
+            print(json.dumps(out_data, indent=2))
+            return 0
 
         if args.subcommand == "tui":
             try:

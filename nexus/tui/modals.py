@@ -41,6 +41,7 @@ THEME_DESCRIPTIONS = {
     "opencode-dark": "OpenCode violet accent",
     "github-slate": "GitHub-style slate",
     "catppuccin-mocha": "Catppuccin Mocha",
+    "gemini-dark": "Gemini Material 3 dark",
 }
 
 
@@ -280,7 +281,7 @@ class RoutePickerModal(ModalScreen[Optional[str]]):
         except NoMatches:
             return
         option = options.highlighted_option
-        if option is not None and option.id:
+        if option is not None and option.id and not option.disabled and str(option.id) != "no-match":
             self.dismiss(str(option.id))
 
     # -- actions -----------------------------------------------------------

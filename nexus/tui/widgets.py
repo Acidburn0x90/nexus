@@ -2450,7 +2450,9 @@ class InspectorSidebar(Vertical):
                 missing = {
                     key
                     for key, cfg in routes.items()
-                    if str(cfg.get("model", "")) and str(cfg.get("model", "")) not in available
+                    if str(cfg.get("backend", "opencode")) == "opencode"
+                    and str(cfg.get("model", ""))
+                    and str(cfg.get("model", "")) not in available
                 }
         try:
             options = self.query_one("#routes-list", OptionList)

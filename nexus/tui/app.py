@@ -377,7 +377,7 @@ class NexusApp(App[None]):
                 session.agent_mode = self._default_agent_mode
         self.active_id = self.sessions[0].id
         self.history: list[str] = self._read_history()
-        self._route_sessions: dict[tuple[str, str], str] = {}
+        self._route_sessions: dict[str, dict[tuple[str, str], str]] = {}
 
         configured_theme = str(self.config.get("theme") or DEFAULT_THEME)
         self._initial_theme = resolve_theme_name(initial_theme or configured_theme)
@@ -1867,7 +1867,7 @@ class NexusApp(App[None]):
             area.replace(replacement, (row, 0), (row, len(line)))
             end_col = len(replacement)
         elif stripped.startswith("/"):
-            replacement = insert.strip()
+            replacement = insert.lstrip()
             area.replace(replacement, (row, 0), (row, len(line)))
             end_col = len(replacement)
         else:
@@ -2661,8 +2661,6 @@ class NexusApp(App[None]):
     ) -> None:
         council_started = time.monotonic()
         profile_name = profile.name if profile is not None else ""
-        card = CouncilGridCard()
-        self._ui(self._mount_council, card, session_id)
 
         routes = self.routes_data.get("routes", {})
         roles = self.routes_data.get(
@@ -2693,6 +2691,9 @@ class NexusApp(App[None]):
         if not seat_plan:
             self._ui(self._task_failed, session_id, "Council refused: max_children is 0")
             return
+
+        card = CouncilGridCard()
+        self._ui(self._mount_council, card, session_id)
 
         root_span = new_span_id()
         root_details = {
@@ -3220,19 +3221,20 @@ class NexusApp(App[None]):
             )
             session.items.append(item)
             self._save_sessions()
-        card = AssistantMessageCard(f"\n[error] {message}")
-        card.finalize(
-            status="FAIL",
-            route="",
-            model="nexus",
-            quota_tier="FREE",
-            elapsed_ms=0,
-            tokens_in=0,
-            tokens_out=0,
-            tools_count=0,
-            error=message,
-        )
-        self._mount(card)
+        if self.active_id == session_id:
+            card = AssistantMessageCard(f"\n[error] {message}")
+            card.finalize(
+                status="FAIL",
+                route="",
+                model="nexus",
+                quota_tier="FREE",
+                elapsed_ms=0,
+                tokens_in=0,
+                tokens_out=0,
+                tools_count=0,
+                error=message,
+            )
+            self._mount(card)
         self.notify(_clip(message, 90), severity="error", timeout=5)
         self._sync_state()
 

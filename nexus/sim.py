@@ -242,9 +242,20 @@ def merge_problems(ledger: dict, source_id: str, target_id: str) -> dict:
     if target is None:
         raise ValueError(f"unknown target problem '{target_id}'")
 
-    combined = list(target.get("attempts") or []) + list(source.get("attempts") or [])
+    combined = [
+        a for a in (list(target.get("attempts") or []) + list(source.get("attempts") or []))
+        if isinstance(a, dict)
+    ]
     combined.sort(key=lambda a: (int(a.get("round", 0) or 0), str(a.get("sample", ""))))
     target["attempts"] = combined
+
+    src_inv = str(source.get("invariant_summary") or "").strip()
+    if src_inv:
+        tgt_inv = str(target.get("invariant_summary") or "").strip()
+        target["invariant_summary"] = f"{tgt_inv}; {src_inv}" if tgt_inv else src_inv
+    src_arch = int(source.get("archived_attempts_count", 0) or 0)
+    if src_arch > 0:
+        target["archived_attempts_count"] = int(target.get("archived_attempts_count", 0) or 0) + src_arch
 
     source_notes = source.get("model_notes") or {}
     target_notes = target.setdefault("model_notes", {})
@@ -478,7 +489,7 @@ def _distill_problem(problem: dict, keep_recent_attempts: int) -> None:
         note = str(attempt.get("what") or "").strip()
         if note and note not in segments:
             segments.append(note)
-    segments = segments[:8]
+    segments = segments[-8:]
     problem["invariant_summary"] = (
         f"{name}: " + "; ".join(segments) if segments else name
     )
@@ -502,7 +513,7 @@ def _distill_problem(problem: dict, keep_recent_attempts: int) -> None:
         if note not in bucket:
             bucket.append(note)
     for model, entries in notes.items():
-        notes[model] = entries[:12]
+        notes[model] = entries[-12:]
     problem["model_notes"] = notes
 
     # Dead ends: keep prior distilled entries and add every disproven attempt.
@@ -514,7 +525,7 @@ def _distill_problem(problem: dict, keep_recent_attempts: int) -> None:
         entry = _dead_end_entry(attempt)
         if entry and entry not in dead_ends:
             dead_ends.append(entry)
-    problem["dead_ends"] = dead_ends[:32]
+    problem["dead_ends"] = dead_ends[-32:]
 
     keep = max(0, int(keep_recent_attempts))
     retained = attempts[-keep:] if keep else []

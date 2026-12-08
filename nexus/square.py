@@ -13,7 +13,7 @@ import time
 from typing import Optional
 import uuid
 
-from nexus.visualizer import pad_ansi, visible_len
+from nexus.visualizer import pad_ansi, truncate_ansi, visible_len
 
 DEFAULT_SQUARE_PATH = Path.home() / ".local/state/nexus/square.jsonl"
 DEFAULT_BOARD_PATH = Path.home() / ".local/state/nexus/BOARD.md"
@@ -147,7 +147,7 @@ def format_square_context(
     if posts:
         lines.append("## Recent Agent Posts (square.jsonl)")
         for p in posts:
-            ts_str = time.strftime("%H:%M:%S", time.localtime(float(p.get("ts", 0))))
+            ts_str = time.strftime("%H:%M:%S", time.localtime(float(p.get("ts") or 0)))
             v_badge = "✓verified" if p.get("verified") else "note"
             author = p.get("author", "agent")
             model = p.get("model", "")
@@ -174,6 +174,8 @@ def render_square_view(
     if width is None:
         term_cols = shutil.get_terminal_size(fallback=(88, 30)).columns
         width = max(80, min(104, term_cols))
+    else:
+        width = max(20, int(width))
 
     # Strip HTML comment and extract update info
     m = re.search(r"<!--\s*updated:\s*([0-9\-]+ [0-9:]+ by [^>]+?)\s*-->", board)
@@ -183,7 +185,7 @@ def render_square_view(
     lines: list[str] = []
 
     # Top header
-    top_title = "[3:square] NEXUS TOWN SQUARE // ~/.local/state/nexus/"
+    top_title = truncate_ansi("[3:square] NEXUS TOWN SQUARE // ~/.local/state/nexus/", max(1, width - 6), "…")
     top_rem = max(0, width - visible_len(top_title) - 6)
     lines.append(f"┌─ {top_title} {'─' * top_rem}─┐")
 
@@ -216,7 +218,7 @@ def render_square_view(
         lines.append(f"│   {pad_ansi('(no posts yet — add with `nexus square post \"<message>\"`)', width - 6)} │")
     else:
         for p in posts:
-            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(p.get("ts", 0))))
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(p.get("ts") or 0)))
             v_mark = "✓" if p.get("verified") else "•"
             author = p.get("author", "agent")
             model = p.get("model", "manual")

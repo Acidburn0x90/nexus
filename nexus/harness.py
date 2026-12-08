@@ -313,13 +313,18 @@ def load_harness_tree(
         for entry in sorted(skills_dir.iterdir()):
             if entry.is_symlink():
                 _assert_within(skills_dir, entry)
-            if not entry.is_dir():
+            if entry.is_dir():
+                path = _layer_file(skills_dir, f"{entry.name}/SKILL.md")
+                fallback = entry.name
+            elif entry.is_file() and entry.suffix.lower() == ".md":
+                path = _layer_file(skills_dir, entry.name)
+                fallback = entry.stem
+            else:
                 continue
-            path = _layer_file(skills_dir, f"{entry.name}/SKILL.md")
             if path is None:
                 continue
             name, description, _body = parse_skill_frontmatter(
-                _read_text(path), fallback_name=entry.name
+                _read_text(path), fallback_name=fallback
             )
             if not name:
                 continue

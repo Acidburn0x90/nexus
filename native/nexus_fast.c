@@ -12,8 +12,10 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
 
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #define NEXUS_CHUNK 65536
@@ -100,6 +102,7 @@ size_t nexus_strip_ansi(const char *src, size_t src_len, char *dst, size_t dst_c
 long long nexus_find_tail_offset(const char *path, size_t keep_lines)
 {
     FILE *fp;
+    struct stat st;
     off_t end;
     off_t effective_end;
     off_t chunk_end;
@@ -115,6 +118,11 @@ long long nexus_find_tail_offset(const char *path, size_t keep_lines)
 
     fp = fopen(path, "rb");
     if (fp == NULL) {
+        return -1;
+    }
+
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(fp);
         return -1;
     }
 

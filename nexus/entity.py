@@ -100,13 +100,21 @@ def _profile_from_dict(data: Any, *, fallback_name: str, source_path: Optional[P
     prec_raw = data.get("precedence")
     precedence = [str(item) for item in prec_raw] if isinstance(prec_raw, list) else None
 
+    raw_turns = data.get("handoff_max_turns", 8)
+    raw_chars = data.get("handoff_max_chars", 6000)
+    try:
+        handoff_max_turns = 8 if raw_turns is None else max(0, int(raw_turns))
+        handoff_max_chars = 6000 if raw_chars is None else max(0, int(raw_chars))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid handoff limit in profile '{name}': {exc}") from exc
+
     return EntityProfile(
         name=name,
         description=str(data.get("description") or ""),
         mode=mode,
         system_persona=system_persona,
-        handoff_max_turns=max(0, int(data.get("handoff_max_turns", 8))),
-        handoff_max_chars=max(0, int(data.get("handoff_max_chars", 6000))),
+        handoff_max_turns=handoff_max_turns,
+        handoff_max_chars=handoff_max_chars,
         default_route=(str(data["default_route"]) if data.get("default_route") else None),
         decision_model=(str(data["decision_model"]) if data.get("decision_model") else None),
         council_roles=council_roles,
@@ -428,6 +436,16 @@ def _is_dry_run_span(sp: dict) -> bool:
     return str(sp.get("step") or "").strip().lower() == "dry-run complete"
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+_WRAPPER_ROUTES = frozenset({"front-desk", "entrypoint", "council"})
+
+
 def compute_performance_stats(
     events: list[dict],
     *,
@@ -444,6 +462,8 @@ def compute_performance_stats(
         sp
         for sp in merged
         if normalize_quota_tier(str(sp.get("quota_tier") or "")) != "ORCHESTRATOR"
+        and str(sp.get("route") or "").strip() not in _WRAPPER_ROUTES
+        and str(sp.get("intent") or "").strip() != "decision"
         and str(sp.get("status") or "").upper() in terminal_statuses
     ]
     if include_dry_run:
@@ -473,9 +493,9 @@ def compute_performance_stats(
         fail = sum(1 for sp in items if str(sp.get("status") or "").upper() == "FAIL")
         timeout = sum(1 for sp in items if str(sp.get("status") or "").upper() == "TIMEOUT")
         interrupted = sum(1 for sp in items if str(sp.get("status") or "").upper() == "INTERRUPTED")
-        latencies = sorted(max(0, int(sp.get("elapsed_ms") or 0)) for sp in items)
-        tok_in = sum(max(0, int(sp.get("tokens_in") or 0)) for sp in items)
-        tok_out = sum(max(0, int(sp.get("tokens_out") or 0)) for sp in items)
+        latencies = sorted(max(0, _safe_int(sp.get("elapsed_ms"))) for sp in items)
+        tok_in = sum(max(0, _safe_int(sp.get("tokens_in"))) for sp in items)
+        tok_out = sum(max(0, _safe_int(sp.get("tokens_out"))) for sp in items)
         premium = sum(
             1 for sp in items if normalize_quota_tier(str(sp.get("quota_tier") or "")) == "PREMIUM"
         )
@@ -506,7 +526,9 @@ def compute_performance_stats(
 def _fmt_ms(ms: int) -> str:
     if ms < 1000:
         return f"{ms}ms"
-    return f"{ms / 1000:.1f}s"
+    if ms < 600_000:
+        return f"{ms / 1000:.1f}s"
+    return f"{ms / 60_000:.1f}m"
 
 
 def _fmt_tok(count: int) -> str:
@@ -538,7 +560,7 @@ def render_stats_table(
             border_color=DIM if color else "",
         )
 
-    name_w = max(14, min(28, target_w - 60))
+    name_w = max(14, min(28, target_w - 61))
     header = (
         f"{pad_ansi(g_label, name_w)} │ "
         f"{pad_ansi('RUNS', 4, 'right')} │ "

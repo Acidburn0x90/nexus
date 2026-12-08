@@ -44,4 +44,5 @@ Cross-Model SIM Data Distillation.pdf
 
 # Temporary harness probe state
 .nexus/tmp/
+*.bak
 

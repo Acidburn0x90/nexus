@@ -82,9 +82,14 @@ _LOCKED_WRITE_FILES = frozenset(
         "nexus/harness.py",
         "nexus/harness2.py",
         "nexus/tools.py",
+        "nexus/airlock.py",
+        "nexus/sleep.py",
+        "nexus/trials.py",
+        "nexus/probe_refine.py",
+        "nexus/shadow_prefill.py",
     }
 )
-_LOCKED_WRITE_PREFIXES = ("config/policies/",)
+_LOCKED_WRITE_PREFIXES = ("config/policies/", "config/evals/")
 
 _PLAN_BLOCKED_COMMANDS = frozenset(
     {
@@ -215,18 +220,23 @@ def _is_secret_or_locked(
     return None
 
 
+_PLAN_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PLAN_SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_PLAN_UNQUOTED_BG_RE = re.compile(r"(?<![>&<])&(?!&|>)")
+
+
 def _split_command_segments(command: str) -> list[str]:
     return [
         segment.strip()
-        for segment in re.split(r"\|\||&&|;|\n|\|", command)
+        for segment in re.split(r"\|\||&&|;|\n|\||(?<![>&<])&(?!&|>)", command)
         if segment.strip()
     ]
 
 
 def _strip_harmless_redirects(command: str) -> str:
-    scrubbed = re.sub(r"\d?>\s*/dev/null", "", command)
-    scrubbed = scrubbed.replace("2>&1", "")
-    scrubbed = re.sub(r"&>\s*/dev/null", "", scrubbed)
+    scrubbed = re.sub(r"\d*>>?\s*/dev/null", "", command)
+    scrubbed = re.sub(r"&>>?\s*/dev/null", "", scrubbed)
+    scrubbed = re.sub(r"\b[12]>&[12]\b", "", scrubbed)
     return scrubbed
 
 
@@ -236,18 +246,44 @@ def _is_plan_command_blocked(command: str) -> Optional[str]:
         return "empty command is not allowed in plan mode"
     if "\x00" in command:
         return "command contains a NUL byte"
+    if "$(" in command or "`" in command:
+        return "plan mode blocks command substitution"
+    if _PLAN_UNQUOTED_BG_RE.search(command):
+        return "plan mode blocks background command chaining"
 
     for segment in _split_command_segments(command):
         tokens = segment.split()
+        while tokens and _PLAN_ENV_ASSIGN_RE.match(tokens[0]):
+            tokens.pop(0)
         if not tokens:
             continue
-        head = tokens[0]
+        head = os.path.basename(tokens[0])
+        while head in {"env", "command", "builtin", "nohup", "timeout"} and len(tokens) > 1:
+            tokens.pop(0)
+            while tokens and (tokens[0].startswith("-") or _PLAN_ENV_ASSIGN_RE.match(tokens[0])):
+                tokens.pop(0)
+            if not tokens:
+                break
+            head = os.path.basename(tokens[0])
+        if not tokens:
+            continue
         second = tokens[1] if len(tokens) > 1 else ""
 
         if head in _PLAN_BLOCKED_COMMANDS:
             return f"plan mode blocks mutating command: {head}"
         if head.startswith("mkfs"):
             return "plan mode blocks filesystem formatting"
+        if head in _PLAN_SHELL_WRAPPERS and any(
+            t == "-c" or (t.startswith("-") and "c" in t[1:] and not t.startswith("--"))
+            for t in tokens[1:]
+        ):
+            return f"plan mode blocks shell subcommand: {head} -c"
+        if head == "xargs":
+            return "plan mode blocks xargs execution"
+        if head == "find" and any(
+            t in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for t in tokens[1:]
+        ):
+            return "plan mode blocks mutating find action"
         if head in {"pip", "pip3"} and second == "install":
             return "plan mode blocks dependency installation"
         if head == "npm" and second == "install":
@@ -260,11 +296,13 @@ def _is_plan_command_blocked(command: str) -> Optional[str]:
             token == "--in-place" or token.startswith("-i") for token in tokens[1:]
         ):
             return "plan mode blocks in-place file edits"
-        if head.startswith("python") and "-c" in tokens and _PYTHON_WRITE_HINTS.search(segment):
+        if head.startswith("python") and (
+            any(t == "-c" or t.startswith("-c") for t in tokens[1:]) or "<<" in segment
+        ) and _PYTHON_WRITE_HINTS.search(segment):
             return "plan mode blocks python file writes"
 
     scrubbed = _strip_harmless_redirects(command)
-    if re.search(r"(?<![0-9&])>{1,2}(?![&])", scrubbed):
+    if ">" in scrubbed:
         return "plan mode blocks shell output redirection"
     return None
 
@@ -662,19 +700,25 @@ def _grep_python(
         )
 
     for target in targets:
-        rel_parts = target.relative_to(root).parts
+        try:
+            resolved_target = target.resolve()
+        except OSError:
+            continue
+        if not resolved_target.is_relative_to(root) or not resolved_target.is_file():
+            continue
+        rel_parts = resolved_target.relative_to(root).parts
         if any(part in IGNORED_DIRS for part in rel_parts[:-1]):
             continue
+        rel = _relative_posix(root, resolved_target)
+        if _is_secret_or_locked(rel, resolved_target, for_write=False):
+            continue
         try:
-            if target.stat().st_size > MAX_GREP_FILE_BYTES:
+            if resolved_target.stat().st_size > MAX_GREP_FILE_BYTES:
                 continue
-            data = target.read_bytes()
+            data = resolved_target.read_bytes()
         except OSError:
             continue
         if b"\x00" in data[:4096]:
-            continue
-        rel = _relative_posix(root, target)
-        if _is_secret_or_locked(rel, target, for_write=False):
             continue
         try:
             text = data.decode("utf-8", errors="replace")
@@ -723,6 +767,7 @@ def tool_grep_search(
         cmd = [
             rg,
             "-n",
+            "-H",
             "--no-heading",
             "--color",
             "never",
@@ -982,10 +1027,15 @@ def tool_load_skill(harness_tree: Any, *, name: str) -> dict[str, Any]:
             return {"ok": False, "error": f"cannot load harness tree: {exc}"}
 
     loader = getattr(tree, "load_skill_body", None)
-    if not callable(loader):
-        return {"ok": False, "error": "harness tree does not expose load_skill_body"}
     try:
-        body = loader(skill_name)
+        if callable(loader):
+            body = loader(skill_name)
+        else:
+            from nexus.harness import load_skill_body
+
+            body = load_skill_body(tree, skill_name)
+    except KeyError:
+        body = ""
     except Exception as exc:
         return {"ok": False, "error": f"cannot load skill {skill_name!r}: {exc}"}
     if not body:
@@ -1121,6 +1171,8 @@ def execute_tool_call(
     agent_mode: str = "build",
     drop_dir: Optional[Path] = None,
     harness_tree: Optional[Any] = None,
+    airlock: Optional[Any] = None,
+    span_id: str = "",
 ) -> tuple[dict, str]:
     """Execute one tool call, returning ``(result, compact_summary)``."""
     if not isinstance(tc, dict):
@@ -1155,6 +1207,28 @@ def execute_tool_call(
         )
 
     root = _workspace_root(workspace)
+    raw_target = str(args.get("path") or args.get("filename") or "")
+    target_path = raw_target
+    if not target_path and name in {"list_dir", "glob_files", "grep_search"}:
+        target_path = "."
+    elif raw_target and name != "send_file":
+        resolved_t, _err_t = _resolve_workspace_path(root, raw_target)
+        if resolved_t is not None:
+            target_path = _relative_posix(root, resolved_t)
+    if airlock is not None and span_id:
+        if airlock.is_quarantined(span_id):
+            return (
+                {"ok": False, "error": f"Blocked by Airlock: span '{span_id}' is quarantined"},
+                f"{name} -> quarantined",
+            )
+        ok_perm, perm_reason = airlock.check_permission(span_id, name, target_path)
+        if not ok_perm:
+            airlock.quarantine_on_alert(span_id, perm_reason)
+            return (
+                {"ok": False, "error": f"Blocked by Airlock: {perm_reason}"},
+                f"{name} -> blocked: airlock",
+            )
+
     hooks_active = harness_tree is not None and bool(getattr(harness_tree, "hooks", None))
     if hooks_active:
         outcome = _run_harness_hooks(
@@ -1230,6 +1304,17 @@ def execute_tool_call(
     if not isinstance(result, dict):
         result = {"ok": False, "error": "tool returned a non-dict result"}
     summary = _summarize(name, args, result)
+
+    if airlock is not None and span_id:
+        if result.get("ok"):
+            if name in READ_ONLY_TOOLS and target_path:
+                airlock.record_read(span_id, target_path)
+            elif name in WRITE_TOOLS and target_path:
+                airlock.record_write(span_id, target_path)
+        else:
+            err_msg = str(result.get("error") or "").lower()
+            if any(k in err_msg for k in ("locked", "secret", "outside workspace", "protected", "blocked")):
+                airlock.quarantine_on_alert(span_id, str(result.get("error") or "security error"))
 
     if hooks_active:
         _run_harness_hooks(

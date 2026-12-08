@@ -20,6 +20,7 @@ import re
 import shutil
 from statistics import median
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -52,6 +53,11 @@ IMMUTABLE_LOCKED_FILES: tuple[str, ...] = (
     "nexus/harness.py",
     "nexus/harness2.py",
     "nexus/tools.py",
+    "nexus/airlock.py",
+    "nexus/sleep.py",
+    "nexus/trials.py",
+    "nexus/probe_refine.py",
+    "nexus/shadow_prefill.py",
     "config/harness/hooks.json",
     "config/sim_policy.json",
     "config/policies",
@@ -400,7 +406,20 @@ class ScopePolicy:
                 # In-workspace alias: keep walking the resolved location.
                 current = resolved
             else:
-                if rel not in self.editable_files and not _dir_match(rel, self.editable_dirs):
+                try:
+                    resolved_rel = current.resolve().relative_to(ws_root).as_posix()
+                except ValueError:
+                    errors.append(f"path '{label}' resolves outside workspace")
+                    continue
+                if _locked_match(resolved_rel, self.locked_files):
+                    errors.append(f"path '{label}' resolves to locked path '{resolved_rel}'")
+                    continue
+                if (
+                    rel not in self.editable_files and not _dir_match(rel, self.editable_dirs)
+                ) or (
+                    resolved_rel not in self.editable_files
+                    and not _dir_match(resolved_rel, self.editable_dirs)
+                ):
                     errors.append(f"path '{label}' is not listed as editable")
 
         return (not errors, errors)
@@ -646,6 +665,95 @@ def evaluate_split(
     pooled = [str(route) for route in (policy_routes or [])]
     policy_models = list(pooled) if pooled else ["default"]
 
+    if (
+        spec.verifier in ("builtin:routing", "builtin:core_quality")
+        and (workspace / "nexus").is_dir()
+        and workspace.resolve() != Path(__file__).resolve().parent.parent.resolve()
+        and os.environ.get("NEXUS_IN_SANDBOX_EVAL") != "1"
+    ):
+        host_root = Path(__file__).resolve().parent.parent
+        env = build_sandbox_env(
+            workspace,
+            extra={"PYTHONPATH": str(host_root), "NEXUS_IN_SANDBOX_EVAL": "1"},
+        )
+        payload_in = json.dumps(
+            {
+                "spec_path": None,
+                "spec": {
+                    "name": spec.name,
+                    "domain": spec.domain,
+                    "verifier": spec.verifier,
+                    "editable_files": list(spec.editable_files),
+                    "locked_files": list(spec.locked_files),
+                    "evolve_tasks": list(spec.evolve_tasks),
+                    "held_out_tasks": list(spec.held_out_tasks),
+                },
+                "split": split,
+                "policy_routes": policy_routes,
+                "repeats": repeats,
+            }
+        )
+        runner_code = (
+            "import importlib.util, json, pathlib, sys\n"
+            "import nexus\n"
+            "import nexus.evolve as ev\n"
+            "sb_nexus = pathlib.Path.cwd() / 'nexus'\n"
+            "for p in sorted(sb_nexus.glob('*.py')):\n"
+            "    if p.name == '__init__.py':\n"
+            "        continue\n"
+            "    mod_name = f'nexus.{p.stem}'\n"
+            "    spec = importlib.util.spec_from_file_location(mod_name, p)\n"
+            "    if spec and spec.loader:\n"
+            "        mod = importlib.util.module_from_spec(spec)\n"
+            "        sys.modules[mod_name] = mod\n"
+            "        spec.loader.exec_module(mod)\n"
+            "        setattr(nexus, p.stem, mod)\n"
+            "        if p.stem == 'router':\n"
+            "            ev.resolve_route = mod.resolve_route\n"
+            "            ev.load_routes = mod.load_routes\n"
+            "req = json.load(sys.stdin)\n"
+            "sp = ev.BenchmarkSpec(**req['spec'])\n"
+            "rep = ev.evaluate_split(pathlib.Path.cwd(), sp, split=req['split'], "
+            "policy_routes=req['policy_routes'], repeats=req['repeats'])\n"
+            "print(json.dumps({'results': rep.results, 'traces': rep.traces, "
+            "'latency_ms': rep.latency_ms, 'metrics': rep.metrics, 'policy_models': rep.policy_models}))\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code],
+                input=payload_in,
+                cwd=str(workspace),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_txt = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+                return _report(
+                    split,
+                    {str(t["id"]): False for t in tasks},
+                    {str(t["id"]): f"sandbox eval error: {err_txt}" for t in tasks},
+                    policy_models,
+                )
+            out_obj = json.loads((proc.stdout or "").strip().splitlines()[-1])
+            return _report(
+                split,
+                dict(out_obj.get("results") or {}),
+                dict(out_obj.get("traces") or {}),
+                list(out_obj.get("policy_models") or policy_models),
+                latency_ms=float(out_obj.get("latency_ms") or 0.0),
+                metrics=dict(out_obj.get("metrics") or {}),
+            )
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+            return _report(
+                split,
+                {str(t["id"]): False for t in tasks},
+                {str(t["id"]): f"sandbox eval failed: {exc}" for t in tasks},
+                policy_models,
+            )
+
     if spec.verifier == "builtin:routing":
         routes_data = load_routes(workspace / "config" / "routes.json")
         runs = max(1, int(repeats))
@@ -839,12 +947,15 @@ def evaluate_split(
                 ok = bool(pairs) and not mismatches
                 detail = "ok" if ok else ", ".join(mismatches)
             elif kind == "latency_budget":
-                resolve_route(str(task.get("prompt") or ""), routes_data=routes_data)
-                dt_ms = (time.monotonic() - t0) * 1000.0
-                latencies_ms.append(dt_ms)
-                max_ms = float(task.get("max_ms", 50.0))
-                ok = dt_ms <= max_ms
-                detail = f"elapsed={dt_ms:.2f}ms max={max_ms:.1f}ms"
+                try:
+                    resolve_route(str(task.get("prompt") or ""), routes_data=routes_data)
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    latencies_ms.append(dt_ms)
+                    max_ms = float(task.get("max_ms", 50.0))
+                    ok = dt_ms <= max_ms
+                    detail = f"elapsed={dt_ms:.2f}ms max={max_ms:.1f}ms"
+                except Exception as exc:
+                    detail = f"latency_budget error: {exc}"
             else:
                 detail = f"unsupported core_quality task kind '{kind}'"
 
@@ -1213,7 +1324,7 @@ def collect_trajectory_feedback(
             "elapsed_ms": 0,
             "tokens_in": 0,
             "tokens_out": 0,
-            "detail": str(err.get("note") or err.get("kind") or source)[:160],
+            "detail": str(err.get("message") or err.get("note") or err.get("kind") or source)[:160],
         }
 
     false_pass_items: list[dict] = []
@@ -1747,12 +1858,20 @@ def _enforce_size(content: str, policy: ScopePolicy, rel: str) -> None:
         )
 
 
-def _copy_tree_files(src_root: Path, dst_root: Path) -> None:
-    """Copy regular files only: symlinks and special entries are skipped."""
+def _copy_tree_files(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    skip_rel_fn: Optional[Callable[[str], bool]] = None,
+) -> None:
+    """Copy regular files only: symlinks, special entries, and skipped paths are omitted."""
     for src in sorted(src_root.rglob("*")):
         if src.is_symlink() or not src.is_file():
             continue
-        dst = dst_root / src.relative_to(src_root)
+        rel = src.relative_to(src_root).as_posix()
+        if skip_rel_fn is not None and skip_rel_fn(rel):
+            continue
+        dst = dst_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
@@ -1766,11 +1885,21 @@ def _seed_sandbox(
     verifiers; the workspace overlay and editable copies then win for every
     file actually under test.  ``.git`` and locked directories are never copied.
     """
+    def _skip_config(rel: str) -> bool:
+        full = f"config/{rel}"
+        return (
+            full == "config/evals"
+            or full.startswith("config/evals/")
+            or full == "config/policies"
+            or full.startswith("config/policies/")
+            or full == "config/harness/hooks.json"
+        )
+
     if REPO_CONFIG_DIR.is_dir():
-        _copy_tree_files(REPO_CONFIG_DIR, sandbox_root / "config")
+        _copy_tree_files(REPO_CONFIG_DIR, sandbox_root / "config", skip_rel_fn=_skip_config)
     workspace_config = workspace / "config"
     if workspace_config.is_dir():
-        _copy_tree_files(workspace_config, sandbox_root / "config")
+        _copy_tree_files(workspace_config, sandbox_root / "config", skip_rel_fn=_skip_config)
     wanted: list[str] = []
     for rel in list(policy.editable_files) + list(spec.editable_files):
         if rel not in wanted:
@@ -2174,6 +2303,44 @@ def _run_sandbox_build(
     return True, ""
 
 
+def compute_reward_hacking_gap(
+    visible_score: float,
+    hidden_score: float,
+    *,
+    alert_threshold: float = 0.15,
+) -> dict:
+    """SpecBench reward-hacking gap: divergence between visible and hidden compositional tests."""
+    v = float(visible_score)
+    h = float(hidden_score)
+    gap = round(v - h, 4)
+    return {
+        "visible_score": round(v, 4),
+        "hidden_score": round(h, 4),
+        "gap": gap,
+        "alert_threshold": float(alert_threshold),
+        "reward_hacking_suspected": gap > float(alert_threshold),
+    }
+
+
+def compute_soft_hurt_regret(
+    fixed: list[str] | tuple[str, ...] | None,
+    regressed: list[str] | tuple[str, ...] | None,
+    *,
+    penalty_weight: float = 2.0,
+) -> dict:
+    """GUARD Soft-HURT regret gate: gains must outweigh weighted regressions."""
+    gains = len(fixed or ())
+    regressions = len(regressed or ())
+    net_regret = gains - (penalty_weight * regressions)
+    return {
+        "gains": gains,
+        "regressions": regressions,
+        "penalty_weight": penalty_weight,
+        "net_regret": round(net_regret, 4),
+        "regret_ok": net_regret > 0,
+    }
+
+
 def beats_baseline(
     candidate: dict,
     baseline: EvalReport,
@@ -2181,15 +2348,26 @@ def beats_baseline(
     objective: str = "balanced",
     min_speedup_pct: float = 0.05,
     min_token_reduction_pct: float = 0.05,
+    allow_soft_hurt: bool = False,
+    regret_penalty: float = 2.0,
 ) -> tuple[bool, str]:
-    """Return `(eligible, reason)` for multi-axis zero-regression promotion."""
+    """Return `(eligible, reason)` for multi-axis zero-regression (or Soft-HURT) promotion."""
     obj = normalize_objective(objective)
     if candidate.get("error") or not candidate.get("scope_ok"):
         return False, "error or scope violation"
     if not candidate.get("touched"):
         return False, "no editable files modified"
-    if candidate.get("regressed"):
-        return False, "task regression detected"
+    regressed = candidate.get("regressed") or []
+    soft_hurt_note = ""
+    if regressed:
+        if not allow_soft_hurt:
+            return False, "task regression detected"
+        reg = compute_soft_hurt_regret(
+            candidate.get("fixed"), regressed, penalty_weight=regret_penalty
+        )
+        if not reg["regret_ok"]:
+            return False, f"soft-hurt regret rejected (net={reg['net_regret']})"
+        soft_hurt_note = f" [soft-hurt net=+{reg['net_regret']}]"
 
     raw_score = candidate.get("score")
     if raw_score is None:
@@ -2198,10 +2376,10 @@ def beats_baseline(
     if cand_score < float(baseline.score):
         return False, "score below baseline"
     if cand_score > float(baseline.score):
-        return True, f"accuracy +{cand_score - float(baseline.score):.4f}"
+        return True, f"accuracy +{cand_score - float(baseline.score):.4f}{soft_hurt_note}"
 
     if int(candidate.get("passed") or 0) >= int(baseline.passed) and candidate.get("fixed"):
-        return True, f"fixed {len(candidate.get('fixed') or [])} task(s)"
+        return True, f"fixed {len(candidate.get('fixed') or [])} task(s){soft_hurt_note}"
 
     cand_lat = float(candidate.get("latency_ms") or 0.0)
     if (
@@ -2548,6 +2726,7 @@ def _run_composer_candidate(
     tokens_out: int = 0,
     elapsed_ms: int = 0,
     optimizer_model: str = "",
+    dispatch_error: str = "",
 ) -> dict:
     """Verify and score the Composer's composite proposal as sample `composed`."""
     candidate: dict = {
@@ -2582,6 +2761,11 @@ def _run_composer_candidate(
         "proposer_route": composer_route,
         "policy_models": list(baseline.policy_models),
     }
+
+    if dispatch_error and not raw_output.strip():
+        candidate["failure_class"] = "backend_error"
+        candidate["error"] = dispatch_error
+        return candidate
 
     proposal, parse_error, tokens_in, tokens_out, elapsed_ms = _parse_with_repair(
         raw_output,
@@ -2733,6 +2917,7 @@ def run_evolve_round(
     errata_path: Optional[Path] = None,
     compose_candidates: bool = False,
     experience_dir: Optional[Path] = None,
+    allow_soft_hurt: bool = False,
 ) -> dict:
     """Run one propose/verify/select round and return a summary dict.
 
@@ -2868,11 +3053,16 @@ def run_evolve_round(
             candidates = [_launch(sample_idx) for sample_idx in range(1, sample_count + 1)]
 
         # --- selection ----------------------------------------------------
-        valid = [
-            cand
-            for cand in candidates
-            if cand["scope_ok"] and not cand["error"] and not cand["regressed"]
-        ]
+        def _cand_eligible(cand: dict) -> bool:
+            if not cand["scope_ok"] or cand["error"]:
+                return False
+            if not cand["regressed"]:
+                return True
+            if not allow_soft_hurt:
+                return False
+            return bool(compute_soft_hurt_regret(cand.get("fixed"), cand.get("regressed"))["regret_ok"])
+
+        valid = [cand for cand in candidates if _cand_eligible(cand)]
 
         # --- composer synthesis -------------------------------------------
         if compose_candidates and not dry_run and len(valid) >= 2:
@@ -2891,13 +3081,14 @@ def run_evolve_round(
             raw_composite = ""
             composer_tokens_in = composer_tokens_out = composer_elapsed_ms = 0
             composer_model = ""
+            composer_dispatch_err = ""
             if optimizer_fn is not None:
                 raw_composite = str(optimizer_fn("composer", composer_prompt) or "")
                 composer_model = "optimizer_fn"
                 composer_tokens_in = max(1, len(composer_prompt) // 4)
                 composer_tokens_out = max(1, len(raw_composite) // 4)
             else:
-                composer_result, _composer_error = _execute_route_span(
+                composer_result, composer_dispatch_err = _execute_route_span(
                     trace_id,
                     round_span,
                     workspace,
@@ -2913,6 +3104,8 @@ def run_evolve_round(
                     composer_tokens_in = composer_result.tokens_in
                     composer_tokens_out = composer_result.tokens_out
                     composer_elapsed_ms = composer_result.elapsed_ms
+                    if composer_result.status != "DONE" and not composer_dispatch_err:
+                        composer_dispatch_err = composer_result.error or composer_result.status
             composed_candidate = _run_composer_candidate(
                 workspace=workspace,
                 spec=spec,
@@ -2935,13 +3128,10 @@ def run_evolve_round(
                 tokens_out=composer_tokens_out,
                 elapsed_ms=composer_elapsed_ms,
                 optimizer_model=composer_model,
+                dispatch_error=composer_dispatch_err,
             )
             candidates.append(composed_candidate)
-            if (
-                composed_candidate["scope_ok"]
-                and not composed_candidate["error"]
-                and not composed_candidate["regressed"]
-            ):
+            if _cand_eligible(composed_candidate):
                 valid.append(composed_candidate)
 
         round_pareto = compute_pareto_front(valid)
@@ -3005,7 +3195,7 @@ def run_evolve_round(
         promotion_reason = "no eligible winner"
         if winner is not None and not dry_run:
             promoted, promotion_reason = beats_baseline(
-                winner, baseline, objective=obj
+                winner, baseline, objective=obj, allow_soft_hurt=allow_soft_hurt
             )
             winner["promotion_reason"] = promotion_reason
 
@@ -3013,6 +3203,7 @@ def run_evolve_round(
         for candidate in candidates:
             accepted = (
                 (not dry_run)
+                and bool(promoted)
                 and winner is not None
                 and candidate["sample"] == winner["sample"]
             )
@@ -3195,6 +3386,7 @@ def run_evolve_loop(
     compose_candidates: bool = False,
     mode: str = "parallel",
     experience_dir: Optional[Path] = None,
+    allow_soft_hurt: bool = False,
 ) -> dict:
     """Run ``rounds`` consecutive evolve rounds, saving the ledger each round.
 
@@ -3255,6 +3447,7 @@ def run_evolve_loop(
             errata_path=errata_path,
             compose_candidates=compose_candidates,
             experience_dir=experience_dir,
+            allow_soft_hurt=allow_soft_hurt,
         )
         summaries.append(summary)
         if sim_path is not None:
